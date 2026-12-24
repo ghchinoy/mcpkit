@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"time"
 )
 
@@ -18,6 +19,29 @@ const (
 	defaultDialTimeout   = 3 * time.Second
 	defaultMaxRedirects  = 3
 )
+
+// blockedPrefixes lists IANA special-purpose IPv4 and IPv6 ranges not covered
+// by Go's standard netip.Addr predicates (CGNAT, NAT64, 0.0.0.0/8, benchmark,
+// documentation, discard, 6to4, and reserved/broadcast spaces).
+var blockedPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),       // RFC 1122 "this network"
+	netip.MustParsePrefix("100.64.0.0/10"),   // RFC 6598 Shared Address Space (CGNAT)
+	netip.MustParsePrefix("192.0.0.0/24"),    // RFC 6890 IETF Protocol Assignments
+	netip.MustParsePrefix("192.0.2.0/24"),    // RFC 5737 TEST-NET-1
+	netip.MustParsePrefix("198.18.0.0/15"),   // RFC 2544 Benchmarking
+	netip.MustParsePrefix("198.51.100.0/24"), // RFC 5737 TEST-NET-2
+	netip.MustParsePrefix("203.0.113.0/24"),  // RFC 5737 TEST-NET-3
+	netip.MustParsePrefix("240.0.0.0/4"),     // RFC 1112 Reserved + 255.255.255.255/32
+	netip.MustParsePrefix("64:ff9b::/96"),    // RFC 6052 IPv4/IPv6 Translation (NAT64)
+	netip.MustParsePrefix("64:ff9b:1::/48"),  // RFC 8215 Local-Use NAT64
+	netip.MustParsePrefix("100::/64"),        // RFC 6666 Discard-Only
+	netip.MustParsePrefix("2001::/23"),       // RFC 2928 IETF Protocol Assignments (incl. Teredo)
+	netip.MustParsePrefix("2001:db8::/32"),   // RFC 3849 Documentation
+	netip.MustParsePrefix("2002::/16"),       // RFC 3056 6to4
+	netip.MustParsePrefix("fc00::/7"),        // RFC 4193 Unique Local
+	netip.MustParsePrefix("fe80::/10"),       // RFC 4291 Link-Local
+	netip.MustParsePrefix("ff00::/8"),        // RFC 4291 Multicast
+}
 
 // SafeHTTPClientConfig customizes SafeHTTPClient timeouts and redirect limits.
 type SafeHTTPClientConfig struct {
@@ -57,8 +81,9 @@ func WithMaxRedirects(n int) SafeHTTPClientOption {
 }
 
 // SafeHTTPClient returns an HTTP client whose dialer blocks private, loopback,
-// link-local, multicast, and unspecified IP addresses. Redirects are restricted
-// to HTTPS and bounded to prevent SSRF redirect chains.
+// link-local, CGNAT, NAT64, multicast, unspecified, and IANA special-purpose
+// IP addresses. Redirects are restricted to HTTPS and bounded to prevent SSRF
+// redirect chains.
 func SafeHTTPClient(opts ...SafeHTTPClientOption) *http.Client {
 	cfg := SafeHTTPClientConfig{
 		Timeout:      defaultClientTimeout,
@@ -90,7 +115,7 @@ func SafeHTTPClient(opts ...SafeHTTPClientOption) *http.Client {
 
 // SafeDialContext returns a DialContext function that resolves hostnames and
 // refuses connections when any resolved IP is private, loopback, link-local,
-// multicast, or unspecified.
+// CGNAT, NAT64, multicast, unspecified, or IANA special-purpose.
 func SafeDialContext(dialTimeout time.Duration) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	if dialTimeout <= 0 {
 		dialTimeout = defaultDialTimeout
@@ -127,16 +152,32 @@ func SafeDialContext(dialTimeout time.Duration) func(ctx context.Context, networ
 	}
 }
 
-// IsBlockedIP reports whether ip falls into an internal or non-routable range
-// that must be blocked by SSRF defenses.
+// IsBlockedIP reports whether ip falls into an internal, non-routable, or IANA
+// special-purpose range (including CGNAT, NAT64, 0.0.0.0/8, and IPv4-mapped
+// IPv6 addresses) that must be blocked by SSRF defenses.
 func IsBlockedIP(ip net.IP) bool {
 	if ip == nil {
 		return true
 	}
-	return ip.IsLoopback() ||
-		ip.IsPrivate() ||
-		ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() ||
-		ip.IsMulticast() ||
-		ip.IsUnspecified()
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	addr = addr.Unmap()
+	if !addr.IsValid() ||
+		addr.IsLoopback() ||
+		addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsInterfaceLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsUnspecified() {
+		return true
+	}
+	for _, prefix := range blockedPrefixes {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
 }

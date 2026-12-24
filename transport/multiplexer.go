@@ -104,23 +104,31 @@ func (m *Multiplexer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 2. Check for legacy SSE sessionId query parameter (case-insensitive).
-	hasSessionID := false
-	for k := range r.URL.Query() {
-		if strings.EqualFold(k, "sessionid") {
-			hasSessionID = true
-			break
-		}
-	}
-
-	// 3. Route to Streamable HTTP for SEP-2243 protocol headers, session headers,
-	//    DELETE session termination, or stateless POST without legacy sessionId.
+	// 2. Route to Streamable HTTP before parsing URL queries when headers or
+	//    HTTP method unambiguously identify Streamable HTTP (avoids per-request
+	//    query-map allocations on the hot POST /mcp path).
 	if r.Header.Get("MCP-Protocol-Version") != "" ||
 		r.Header.Get("Mcp-Session-Id") != "" ||
 		r.Method == http.MethodDelete ||
-		(r.Method == http.MethodPost && !hasSessionID) {
+		(r.Method == http.MethodPost && r.URL.RawQuery == "") {
 		m.streamableHandler.ServeHTTP(w, r.WithContext(telemetry.ContextWithTransport(ctx, telemetry.TransportStreamableHTTP)))
 		return
+	}
+
+	// 3. For POST requests with a query string, check for legacy SSE sessionId
+	//    query parameter (case-insensitive).
+	if r.Method == http.MethodPost {
+		hasSessionID := false
+		for k := range r.URL.Query() {
+			if strings.EqualFold(k, "sessionid") {
+				hasSessionID = true
+				break
+			}
+		}
+		if !hasSessionID {
+			m.streamableHandler.ServeHTTP(w, r.WithContext(telemetry.ContextWithTransport(ctx, telemetry.TransportStreamableHTTP)))
+			return
+		}
 	}
 
 	// 4. Default fallback: Legacy Server-Sent Events (GET stream or POST with sessionId).

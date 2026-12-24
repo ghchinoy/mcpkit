@@ -1,10 +1,12 @@
 package netsec
 
 import (
+	"container/list"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -84,12 +86,35 @@ func RemoteAddrIP(remoteAddr string) string {
 	return "unknown"
 }
 
+// rateLimitKey normalizes an IP string into a rate-limit bucket key.
+// IPv6 addresses are aggregated to their /64 prefix to prevent callers from
+// rotating /128 interface identifiers within a single /64 allocation.
+func rateLimitKey(ip string) string {
+	raw := strings.TrimSpace(ip)
+	if raw == "" {
+		return "unknown"
+	}
+	addr, err := netip.ParseAddr(raw)
+	if err != nil {
+		return "unknown"
+	}
+	addr = addr.Unmap()
+	if addr.Is6() {
+		return netip.PrefixFrom(addr, 64).Masked().String()
+	}
+	return addr.String()
+}
+
 type tokenBucket struct {
+	key    string
 	tokens float64
 	last   time.Time
 }
 
-// IPRateLimiter is a zero-dependency, bounded per-IP token-bucket rate limiter.
+// IPRateLimiter is a zero-dependency, bounded per-IP token-bucket rate limiter
+// using O(1) LRU eviction, IPv6 /64 aggregation, and a shared overflow bucket
+// under active floods so uncached callers cannot evict active buckets or reset
+// their own burst allowance.
 type IPRateLimiter struct {
 	mu           sync.Mutex
 	refillPerSec float64
@@ -97,7 +122,9 @@ type IPRateLimiter struct {
 	maxEntries   int
 	staleAge     time.Duration
 	now          func() time.Time
-	buckets      map[string]*tokenBucket
+	buckets      map[string]*list.Element
+	lru          *list.List
+	overflow     *tokenBucket
 }
 
 // NewIPRateLimiter creates a bounded per-IP token-bucket limiter.
@@ -112,7 +139,8 @@ func NewIPRateLimiter(refillPerSec, burst float64, maxEntries int) *IPRateLimite
 		maxEntries:   maxEntries,
 		staleAge:     DefaultStaleBucketAge,
 		now:          time.Now,
-		buckets:      make(map[string]*tokenBucket),
+		buckets:      make(map[string]*list.Element),
+		lru:          list.New(),
 	}
 }
 
@@ -121,22 +149,44 @@ func (l *IPRateLimiter) Allow(ip string) bool {
 	if l == nil || l.burst <= 0 {
 		return true
 	}
-	if ip == "" {
-		ip = "unknown"
-	}
+	key := rateLimitKey(ip)
 	now := l.now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	b, ok := l.buckets[ip]
-	if !ok {
-		if len(l.buckets) >= l.maxEntries {
-			l.evictLocked(now)
-		}
-		l.buckets[ip] = &tokenBucket{tokens: l.burst - 1, last: now}
-		return true
+	if elem, ok := l.buckets[key]; ok {
+		b := elem.Value.(*tokenBucket)
+		l.lru.MoveToFront(elem)
+		return l.consumeLocked(b, now)
 	}
 
+	if len(l.buckets) >= l.maxEntries {
+		// Evict stale tail entry in O(1); if even the oldest entry is still
+		// active, throttle new unknown keys through the shared overflow bucket
+		// rather than evicting an active caller or granting fresh bursts.
+		tail := l.lru.Back()
+		if tail != nil {
+			oldest := tail.Value.(*tokenBucket)
+			if now.Sub(oldest.last) >= l.staleAge {
+				l.lru.Remove(tail)
+				delete(l.buckets, oldest.key)
+			}
+		}
+	}
+
+	if len(l.buckets) >= l.maxEntries {
+		if l.overflow == nil {
+			l.overflow = &tokenBucket{key: "_overflow", tokens: l.burst, last: now}
+		}
+		return l.consumeLocked(l.overflow, now)
+	}
+
+	b := &tokenBucket{key: key, tokens: l.burst - 1, last: now}
+	l.buckets[key] = l.lru.PushFront(b)
+	return true
+}
+
+func (l *IPRateLimiter) consumeLocked(b *tokenBucket, now time.Time) bool {
 	elapsed := now.Sub(b.last).Seconds()
 	if elapsed > 0 {
 		b.tokens += elapsed * l.refillPerSec
@@ -150,29 +200,6 @@ func (l *IPRateLimiter) Allow(ip string) bool {
 	}
 	b.tokens--
 	return true
-}
-
-func (l *IPRateLimiter) evictLocked(now time.Time) {
-	cutoff := now.Add(-l.staleAge)
-	for k, b := range l.buckets {
-		if b.last.Before(cutoff) {
-			delete(l.buckets, k)
-		}
-	}
-	if len(l.buckets) < l.maxEntries {
-		return
-	}
-	var oldestKey string
-	var oldestTime time.Time
-	for k, b := range l.buckets {
-		if oldestKey == "" || b.last.Before(oldestTime) {
-			oldestKey = k
-			oldestTime = b.last
-		}
-	}
-	if oldestKey != "" {
-		delete(l.buckets, oldestKey)
-	}
 }
 
 type rateLimitConfig struct {

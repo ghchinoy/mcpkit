@@ -25,8 +25,22 @@ func TestIsBlockedIP(t *testing.T) {
 		{"192.168.1.1", true},
 		{"169.254.169.254", true},
 		{"0.0.0.0", true},
-		{"8.8.8.8", false},
-		{"1.1.1.1", false},
+		{"0.1.2.3", true},
+		{"100.64.0.1", true},         // RFC 6598 CGNAT
+		{"100.127.255.254", true},    // RFC 6598 CGNAT upper bound
+		{"192.0.2.1", true},          // TEST-NET-1
+		{"198.18.0.1", true},         // Benchmarking
+		{"240.0.0.1", true},          // Reserved
+		{"255.255.255.255", true},    // Broadcast
+		{"::ffff:100.64.0.1", true},  // IPv4-mapped IPv6 CGNAT
+		{"::ffff:127.0.0.1", true},   // IPv4-mapped IPv6 loopback
+		{"64:ff9b::8.8.8.8", true},   // NAT64 well-known prefix
+		{"100::1", true},             // Discard-only
+		{"2001:db8::1", true},        // Documentation
+		{"fc00::1", true},            // ULA
+		{"8.8.8.8", false},           // Public IPv4
+		{"1.1.1.1", false},           // Public IPv4
+		{"2606:4700:4700::1", false}, // Public IPv6
 	}
 
 	for _, tc := range tests {
@@ -141,24 +155,45 @@ func TestClientIP_TrustedProxyHops(t *testing.T) {
 	}
 }
 
-func TestIPRateLimiter_BoundedEvictionAndMiddleware(t *testing.T) {
+func TestIPRateLimiter_IPv6AggregationAndOverflowGuard(t *testing.T) {
 	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
-	lim := NewIPRateLimiter(1, 2, 3)
+	lim := NewIPRateLimiter(0.001, 2, 2)
 	lim.now = func() time.Time { return now }
 
-	for _, ip := range []string{"198.51.100.1", "198.51.100.2", "198.51.100.3"} {
-		if !lim.Allow(ip) {
-			t.Fatalf("IPRateLimiter.Allow(%q) = false, want true", ip)
-		}
-		now = now.Add(time.Second)
+	// Two distinct /128 addresses within the same /64 must share one bucket.
+	if !lim.Allow("2606:4700:4700::1") || !lim.Allow("2606:4700:4700::2") {
+		t.Fatal("IPRateLimiter.Allow(same /64) rejected within burst of 2")
 	}
-	if !lim.Allow("198.51.100.4") {
-		t.Fatal("IPRateLimiter.Allow(4th IP) = false, want true after oldest eviction")
-	}
-	if len(lim.buckets) > 3 {
-		t.Errorf("IPRateLimiter bucket count = %d, want <= 3", len(lim.buckets))
+	if lim.Allow("2606:4700:4700::3") {
+		t.Error("IPRateLimiter.Allow(3rd /128 in same /64) = true, want false (/64 aggregation)")
 	}
 
+	// Fill capacity with a second active key, then verify flood IPs hit the shared
+	// overflow bucket instead of evicting active keys or gaining unlimited bursts.
+	if !lim.Allow("8.8.8.8") {
+		t.Fatal("IPRateLimiter.Allow(8.8.8.8) = false, want true")
+	}
+	if !lim.Allow("1.1.1.1") || !lim.Allow("1.0.0.1") {
+		t.Fatal("IPRateLimiter.Allow(overflow burst) rejected within burst of 2")
+	}
+	if lim.Allow("9.9.9.9") {
+		t.Error("IPRateLimiter.Allow(overflow exhausted) = true, want false")
+	}
+	if len(lim.buckets) != 2 {
+		t.Errorf("IPRateLimiter bucket count = %d, want 2", len(lim.buckets))
+	}
+
+	// Advance past staleAge so O(1) tail eviction reclaims stale entries.
+	now = now.Add(DefaultStaleBucketAge + time.Second)
+	if !lim.Allow("9.9.9.9") {
+		t.Error("IPRateLimiter.Allow(9.9.9.9 after staleAge) = false, want true")
+	}
+	if len(lim.buckets) != 2 {
+		t.Errorf("IPRateLimiter bucket count after stale eviction = %d, want 2", len(lim.buckets))
+	}
+}
+
+func TestIPRateLimiter_Middleware(t *testing.T) {
 	var logBuf bytes.Buffer
 	oldDefault := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo})))
@@ -170,7 +205,7 @@ func TestIPRateLimiter_BoundedEvictionAndMiddleware(t *testing.T) {
 	}))
 
 	req1 := httptest.NewRequest(http.MethodPost, "/api/oauth/register", nil)
-	req1.Header.Set("X-Forwarded-For", "203.0.113.50")
+	req1.Header.Set("X-Forwarded-For", "8.8.8.8")
 	rr1 := httptest.NewRecorder()
 	handler.ServeHTTP(rr1, req1)
 	if rr1.Code != http.StatusOK {
@@ -178,7 +213,7 @@ func TestIPRateLimiter_BoundedEvictionAndMiddleware(t *testing.T) {
 	}
 
 	req2 := httptest.NewRequest(http.MethodPost, "/api/oauth/register", nil)
-	req2.Header.Set("X-Forwarded-For", "203.0.113.50")
+	req2.Header.Set("X-Forwarded-For", "8.8.8.8")
 	rr2 := httptest.NewRecorder()
 	handler.ServeHTTP(rr2, req2)
 	if rr2.Code != http.StatusTooManyRequests {
@@ -192,8 +227,8 @@ func TestIPRateLimiter_BoundedEvictionAndMiddleware(t *testing.T) {
 	if err := json.Unmarshal(bytes.TrimSpace(logBuf.Bytes()), &rec); err != nil {
 		t.Fatalf("unmarshaling rate_limited log failed: %v", err)
 	}
-	if rec["event"] != "rate_limited" || rec["bucket"] != "dcr" || rec["remoteIP"] != "203.0.113.50" {
-		t.Errorf("IPRateLimiter.Middleware log record = %v, want event=rate_limited bucket=dcr remoteIP=203.0.113.50", rec)
+	if rec["event"] != "rate_limited" || rec["bucket"] != "dcr" || rec["remoteIP"] != "8.8.8.8" {
+		t.Errorf("IPRateLimiter.Middleware log record = %v, want event=rate_limited bucket=dcr remoteIP=8.8.8.8", rec)
 	}
 }
 

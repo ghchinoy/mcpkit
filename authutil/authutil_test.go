@@ -22,7 +22,6 @@ func TestRequireScope(t *testing.T) {
 		return &mcp.CallToolResult{}, out{OK: true}, nil
 	})
 
-	// Missing TokenInfo -> denied.
 	res, _, err := gated(context.Background(), nil, in{})
 	if err != nil {
 		t.Fatalf("RequireScope(no token) err = %v, want nil", err)
@@ -31,8 +30,6 @@ func TestRequireScope(t *testing.T) {
 		t.Errorf("RequireScope(no token) IsError=%v called=%v, want true/false", res.IsError, called)
 	}
 
-	// Token with wildcard scope -> allowed via RequireBearerToken-injected TokenInfo.
-	// Use RequireScopeWithFallback to test positive authorization cleanly.
 	fallbackGated := RequireScopeWithFallback("admin:access", func(_ context.Context, scope string) bool {
 		return scope == "admin:access"
 	}, func(_ context.Context, _ *mcp.CallToolRequest, _ in) (*mcp.CallToolResult, out, error) {
@@ -57,7 +54,19 @@ func TestRequireScope(t *testing.T) {
 
 func TestValidateRedirectURI_AndFormat(t *testing.T) {
 	if !ValidateRedirectURI("http://127.0.0.1:8080/cb", "http://127.0.0.1:54321/cb") {
-		t.Error("ValidateRedirectURI(loopback different port) = false, want true")
+		t.Error("ValidateRedirectURI(http loopback different port) = false, want true")
+	}
+	if ValidateRedirectURI("https://127.0.0.1:8443/cb", "https://127.0.0.1:9443/cb") {
+		t.Error("ValidateRedirectURI(https loopback different port) = true, want false")
+	}
+	if ValidateRedirectURI("http://127.0.0.1:8080/cb", "http://127.0.0.1:54321/cb?injected=1") {
+		t.Error("ValidateRedirectURI(loopback query mismatch) = true, want false")
+	}
+	if ValidateRedirectURI("http://127.0.0.1:8080/cb", "http://user@127.0.0.1:54321/cb") {
+		t.Error("ValidateRedirectURI(loopback userinfo) = true, want false")
+	}
+	if ValidateRedirectURI("http://127.0.0.1:8080/cb", "http://127.0.0.1:54321/cb#frag") {
+		t.Error("ValidateRedirectURI(loopback fragment) = true, want false")
 	}
 	if ValidateRedirectURI("http://127.0.0.1:8080/cb", "http://127.0.0.1:54321/other") {
 		t.Error("ValidateRedirectURI(loopback different path) = true, want false")
@@ -65,18 +74,36 @@ func TestValidateRedirectURI_AndFormat(t *testing.T) {
 	if ValidateRedirectURI("https://app.example.com/cb", "https://evil.example.com/cb") {
 		t.Error("ValidateRedirectURI(different HTTPS hosts) = true, want false")
 	}
-	if !IsValidRedirectURIFormat("https://app.example.com/cb") {
-		t.Error("IsValidRedirectURIFormat(https) = false, want true")
+
+	validFormats := []string{
+		"https://app.example.com/cb",
+		"http://localhost:9999/callback",
+		"http://127.0.0.1:8080/callback",
+		"com.example.app:/oauth2redirect/callback",
 	}
-	if !IsValidRedirectURIFormat("http://localhost:9999/callback") {
-		t.Error("IsValidRedirectURIFormat(http localhost) = false, want true")
+	for _, uri := range validFormats {
+		if !IsValidRedirectURIFormat(uri) {
+			t.Errorf("IsValidRedirectURIFormat(%q) = false, want true", uri)
+		}
 	}
-	if IsValidRedirectURIFormat("http://example.com/callback") {
-		t.Error("IsValidRedirectURIFormat(non-loopback http) = true, want false")
+
+	invalidFormats := []string{
+		"http://example.com/callback",
+		"https://app.example.com/cb#fragment",
+		"https://user:pass@app.example.com/cb",
+		"https://app.example.com/a/../b",
+		"javascript:alert(1)",
+		"data:text/html,hi",
+		"file:///etc/passwd",
+		"ftp://example.com/cb",
+		"customscheme://cb",
 	}
-	if IsValidRedirectURIFormat("javascript:alert(1)") {
-		t.Error("IsValidRedirectURIFormat(javascript) = true, want false")
+	for _, uri := range invalidFormats {
+		if IsValidRedirectURIFormat(uri) {
+			t.Errorf("IsValidRedirectURIFormat(%q) = true, want false", uri)
+		}
 	}
+
 	if !ClientAllowsRedirectURI([]string{"http://localhost:3000/cb"}, "http://127.0.0.1:41234/cb") {
 		t.Error("ClientAllowsRedirectURI(loopback alias) = false, want true")
 	}
@@ -92,6 +119,8 @@ func TestFetchCIMD(t *testing.T) {
 				ClientName:   "Demo Client",
 				RedirectURIs: []string{"http://127.0.0.1:8080/callback"},
 			})
+		case "/redirect.json":
+			http.Redirect(w, r, srvURL+"/client.json", http.StatusFound)
 		case "/mismatch.json":
 			_ = json.NewEncoder(w).Encode(ClientMetadata{
 				ClientID:     "https://other.example/client.json",
@@ -104,7 +133,6 @@ func TestFetchCIMD(t *testing.T) {
 	defer srv.Close()
 	srvURL = srv.URL
 
-	// Inject srv.Client() in unit test so loopback TLS succeeds; default nil uses SafeHTTPClient().
 	doc, err := FetchCIMD(context.Background(), srv.Client(), srvURL+"/client.json")
 	if err != nil {
 		t.Fatalf("FetchCIMD(valid) err = %v, want nil", err)
@@ -113,12 +141,25 @@ func TestFetchCIMD(t *testing.T) {
 		t.Errorf("FetchCIMD(valid) ClientName = %q, want %q", doc.ClientName, "Demo Client")
 	}
 
+	if _, err := FetchCIMD(context.Background(), srv.Client(), srvURL+"/redirect.json"); err == nil {
+		t.Error("FetchCIMD(redirect) err = nil, want redirect blocked error")
+	}
 	if _, err := FetchCIMD(context.Background(), srv.Client(), srvURL+"/mismatch.json"); err == nil {
 		t.Error("FetchCIMD(mismatch) err = nil, want mismatch error")
 	}
-	if _, err := FetchCIMD(context.Background(), nil, "http://example.com/client.json"); err == nil {
-		t.Error("FetchCIMD(non-HTTPS) err = nil, want invalid URL error")
+
+	badURLs := []string{
+		"http://example.com/client.json",
+		"https://user:pass@example.com/client.json",
+		"https://example.com/client.json#frag",
+		"https://example.com/a/../client.json",
 	}
+	for _, u := range badURLs {
+		if _, err := FetchCIMD(context.Background(), srv.Client(), u); err == nil {
+			t.Errorf("FetchCIMD(%q) err = nil, want invalid URL error", u)
+		}
+	}
+
 	if _, err := FetchCIMD(context.Background(), nil, srvURL+"/client.json"); err == nil || !strings.Contains(err.Error(), "SSRF") {
 		t.Errorf("FetchCIMD(nil client, loopback) err = %v, want SSRF block", err)
 	}
@@ -128,10 +169,23 @@ func TestRequestBaseURL_AndMatchesAnyResource(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/.well-known/oauth-protected-resource", nil)
 	req.Host = "internal.run.app"
 	req.Header.Set("X-Forwarded-Proto", "https")
-	req.Header.Set("X-Forwarded-Host", "mcp.example.com, proxy.internal")
+	req.Header.Set("X-Forwarded-Host", "evil.example, mcp.example.com")
 
-	if got := RequestBaseURL(req, ""); got != "https://mcp.example.com" {
-		t.Errorf("RequestBaseURL(forwarded) = %q, want %q", got, "https://mcp.example.com")
+	// Default RequestBaseURL ignores untrusted forwarded headers.
+	if got := RequestBaseURL(req, ""); got != "http://internal.run.app" {
+		t.Errorf("RequestBaseURL(untrusted proxy) = %q, want %q", got, "http://internal.run.app")
+	}
+	// Trusted proxy hop=1 selects rightmost X-Forwarded-Host and honors X-Forwarded-Proto.
+	if got := RequestBaseURLWithProxyHops(req, "", 1); got != "https://mcp.example.com" {
+		t.Errorf("RequestBaseURLWithProxyHops(hops=1) = %q, want %q", got, "https://mcp.example.com")
+	}
+	// Injected host syntax in X-Forwarded-Host falls back to validated r.Host.
+	injectedReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	injectedReq.Host = "safe.example.com"
+	injectedReq.Header.Set("X-Forwarded-Proto", "https")
+	injectedReq.Header.Set("X-Forwarded-Host", "evil.com/path?x=1#frag")
+	if got := RequestBaseURLWithProxyHops(injectedReq, "", 1); got != "https://safe.example.com" {
+		t.Errorf("RequestBaseURLWithProxyHops(injected host) = %q, want %q", got, "https://safe.example.com")
 	}
 	if got := RequestBaseURL(req, "https://override.example.com/"); got != "https://override.example.com" {
 		t.Errorf("RequestBaseURL(override) = %q, want %q", got, "https://override.example.com")

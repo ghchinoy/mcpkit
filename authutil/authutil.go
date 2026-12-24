@@ -10,8 +10,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/ghchinoy/mcpkit/netsec"
@@ -88,15 +90,23 @@ func RequireScopeWithFallback[In, Out any](
 }
 
 // FetchCIMD resolves and validates an OAuth Client ID Metadata Document from
-// an HTTPS URL. When client is nil, netsec.SafeHTTPClient() is used to enforce
-// SSRF protections.
+// an HTTPS URL. Per OAuth CIMD rules, URLs containing userinfo, fragments, or
+// dot-segments are rejected, and HTTP redirects are refused so cross-origin
+// redirects cannot spoof client metadata. When client is nil,
+// netsec.SafeHTTPClient() is used to enforce SSRF protections.
 func FetchCIMD(ctx context.Context, client *http.Client, metadataURL string) (ClientMetadata, error) {
-	parsed, err := url.Parse(metadataURL)
-	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.Path == "" || parsed.Path == "/" {
+	if !isValidCIMDURL(metadataURL) {
 		return ClientMetadata{}, fmt.Errorf("invalid CIMD client_id URL %q", metadataURL)
 	}
-	if client == nil {
-		client = netsec.SafeHTTPClient()
+	baseClient := client
+	if baseClient == nil {
+		baseClient = netsec.SafeHTTPClient()
+	}
+	// Copy client struct to block HTTP redirects on CIMD resolution without
+	// mutating the caller's *http.Client.
+	noRedirectClient := *baseClient
+	noRedirectClient.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return errors.New("CIMD endpoint redirect blocked")
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, metadataURL, nil)
@@ -105,7 +115,7 @@ func FetchCIMD(ctx context.Context, client *http.Client, metadataURL string) (Cl
 	}
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := client.Do(req)
+	resp, err := noRedirectClient.Do(req)
 	if err != nil {
 		return ClientMetadata{}, fmt.Errorf("fetching CIMD metadata: %w", err)
 	}
@@ -133,9 +143,41 @@ func FetchCIMD(ctx context.Context, client *http.Client, metadataURL string) (Cl
 	return doc, nil
 }
 
+func isValidCIMDURL(raw string) bool {
+	if raw == "" || strings.Contains(raw, "#") {
+		return false
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme != "https" || !isValidHostHeader(parsed.Host) {
+		return false
+	}
+	if parsed.User != nil || parsed.Fragment != "" {
+		return false
+	}
+	if parsed.Path == "" || parsed.Path == "/" {
+		return false
+	}
+	return !hasDotSegment(parsed.Path) && !hasDotSegment(parsed.RawPath)
+}
+
+func hasDotSegment(p string) bool {
+	if p == "" {
+		return false
+	}
+	for seg := range strings.SplitSeq(p, "/") {
+		if seg == "." || seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
 // ClientAllowsRedirectURI reports whether any registered URI matches redirectURI
 // using RFC 8252 loopback port-agnostic matching.
 func ClientAllowsRedirectURI(registered []string, redirectURI string) bool {
+	if !IsValidRedirectURIFormat(redirectURI) {
+		return false
+	}
 	for _, allowed := range registered {
 		if ValidateRedirectURI(allowed, redirectURI) {
 			return true
@@ -145,25 +187,53 @@ func ClientAllowsRedirectURI(registered []string, redirectURI string) bool {
 }
 
 // IsValidRedirectURIFormat reports whether rawURI is an acceptable OAuth 2.1
-// redirect URI (HTTPS, loopback HTTP, or a non-script RFC 8252 custom scheme).
+// redirect URI: HTTPS with a valid host, HTTP on a loopback host, or a
+// reverse-DNS custom native-app scheme (RFC 8252 §7.1). Fragments, userinfo,
+// dot-segments, and unsafe schemes are rejected.
 func IsValidRedirectURIFormat(rawURI string) bool {
+	if rawURI == "" || strings.Contains(rawURI, "#") {
+		return false
+	}
 	u, err := url.Parse(rawURI)
-	if err != nil || u.Scheme == "" {
+	if err != nil || u.Scheme == "" || u.User != nil || u.Fragment != "" {
+		return false
+	}
+	if hasDotSegment(u.Path) || hasDotSegment(u.RawPath) {
 		return false
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme == "https" {
-		return u.Host != ""
+		return isValidHostHeader(u.Host)
 	}
 	if scheme == "http" {
-		return isLoopbackHost(u.Hostname())
+		return isValidHostHeader(u.Host) && isLoopbackHost(u.Hostname())
 	}
-	return scheme != "javascript" && scheme != "data"
+	// RFC 8252 §7.1 private-use URI scheme: reverse-DNS format with at least
+	// one dot (e.g. "com.example.app:/callback"), rejecting javascript/data/file/ftp.
+	return isReverseDNSScheme(scheme)
 }
 
-// ValidateRedirectURI verifies redirect URIs with RFC 8252 loopback port
-// agnosticism for localhost, 127.0.0.1, and ::1.
+func isReverseDNSScheme(scheme string) bool {
+	if !strings.Contains(scheme, ".") || strings.HasPrefix(scheme, ".") || strings.HasSuffix(scheme, ".") {
+		return false
+	}
+	for i := range len(scheme) {
+		c := scheme[i]
+		valid := (c >= 'a' && c <= 'z') || (i > 0 && ((c >= '0' && c <= '9') || c == '.' || c == '+' || c == '-'))
+		if !valid {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidateRedirectURI verifies redirect URIs with RFC 8252 §7.3 loopback port
+// agnosticism strictly for http:// on localhost, 127.0.0.1, and ::1. Query
+// strings, paths, and userinfo/fragment rules are enforced strictly.
 func ValidateRedirectURI(expected, actual string) bool {
+	if !IsValidRedirectURIFormat(expected) || !IsValidRedirectURIFormat(actual) {
+		return false
+	}
 	if expected == actual {
 		return true
 	}
@@ -172,23 +242,39 @@ func ValidateRedirectURI(expected, actual string) bool {
 	if err1 != nil || err2 != nil {
 		return false
 	}
-	if expURL.Scheme != actURL.Scheme {
+	// RFC 8252 §7.3 loopback port-agnostic matching applies strictly to HTTP.
+	if !strings.EqualFold(expURL.Scheme, "http") || !strings.EqualFold(actURL.Scheme, "http") {
 		return false
 	}
-	if isLoopbackHost(expURL.Hostname()) && isLoopbackHost(actURL.Hostname()) {
-		return expURL.Path == actURL.Path
+	if !isLoopbackHost(expURL.Hostname()) || !isLoopbackHost(actURL.Hostname()) {
+		return false
 	}
-	return false
+	return expURL.Path == actURL.Path &&
+		expURL.RawPath == actURL.RawPath &&
+		expURL.RawQuery == actURL.RawQuery &&
+		expURL.User == nil &&
+		actURL.User == nil &&
+		expURL.Fragment == "" &&
+		actURL.Fragment == ""
 }
 
 func isLoopbackHost(host string) bool {
 	return host == "localhost" || host == "127.0.0.1" || host == "::1"
 }
 
-// RequestBaseURL derives scheme://host for absolute discovery and OAuth URLs.
+// RequestBaseURL derives scheme://host for absolute discovery and OAuth URLs
+// without trusting unverified X-Forwarded-Host or X-Forwarded-Proto headers.
 // If publicBaseURL is non-empty, it is returned (without trailing slash).
-// Otherwise X-Forwarded-Proto and X-Forwarded-Host are honored when present.
+// Use RequestBaseURLWithProxyHops when running behind a trusted reverse proxy.
 func RequestBaseURL(r *http.Request, publicBaseURL string) string {
+	return RequestBaseURLWithProxyHops(r, publicBaseURL, 0)
+}
+
+// RequestBaseURLWithProxyHops derives scheme://host for absolute discovery and
+// OAuth URLs. If publicBaseURL is non-empty, it is returned (without trailing
+// slash). When trustedProxyHops > 0, X-Forwarded-Proto and the N-th rightmost
+// X-Forwarded-Host entry are consulted after strict host syntax validation.
+func RequestBaseURLWithProxyHops(r *http.Request, publicBaseURL string, trustedProxyHops int) string {
 	if trimmed := strings.TrimRight(strings.TrimSpace(publicBaseURL), "/"); trimmed != "" {
 		return trimmed
 	}
@@ -196,18 +282,70 @@ func RequestBaseURL(r *http.Request, publicBaseURL string) string {
 		return ""
 	}
 	scheme := "http"
-	if r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+	if r.TLS != nil {
 		scheme = "https"
 	}
-	host := strings.TrimSpace(r.Header.Get("X-Forwarded-Host"))
-	if host != "" {
-		host, _, _ = strings.Cut(host, ",")
-		host = strings.TrimSpace(host)
+	var host string
+	if trustedProxyHops > 0 {
+		if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+			scheme = "https"
+		}
+		var parts []string
+		for _, hdr := range r.Header.Values("X-Forwarded-Host") {
+			for part := range strings.SplitSeq(hdr, ",") {
+				parts = append(parts, strings.TrimSpace(part))
+			}
+		}
+		if len(parts) >= trustedProxyHops {
+			candidate := parts[len(parts)-trustedProxyHops]
+			if isValidHostHeader(candidate) {
+				host = candidate
+			}
+		}
 	}
 	if host == "" {
-		host = r.Host
+		if isValidHostHeader(r.Host) {
+			host = strings.TrimSpace(r.Host)
+		}
+	}
+	if host == "" {
+		return ""
 	}
 	return scheme + "://" + host
+}
+
+// isValidHostHeader verifies that raw is a valid HTTP host[:port] without
+// path, query, fragment, userinfo, or control characters.
+func isValidHostHeader(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if c <= 0x20 || c >= 0x7f || c == '/' || c == '\\' || c == '?' || c == '#' || c == '@' {
+			return false
+		}
+	}
+	host := s
+	if h, p, err := net.SplitHostPort(s); err == nil {
+		port, err := strconv.Atoi(p)
+		if err != nil || port < 1 || port > 65535 {
+			return false
+		}
+		host = h
+	}
+	if host == "" {
+		return false
+	}
+	if strings.Contains(host, ":") {
+		// Bare bracketed IPv6 literal without port (e.g. "[::1]")
+		if !strings.HasPrefix(host, "[") || !strings.HasSuffix(host, "]") {
+			return net.ParseIP(host) != nil
+		}
+		return net.ParseIP(strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")) != nil
+	}
+	return true
 }
 
 // MatchesAnyResource reports whether audiences matches at least one resource
