@@ -28,7 +28,9 @@ func TestMultiplexer_StreamableHTTPAndTelemetry(t *testing.T) {
 	var logBuf bytes.Buffer
 	logger := telemetry.NewCloudLoggingLogger(&logBuf, slog.LevelInfo)
 
-	srv := mcp.NewServer(&mcp.Implementation{Name: "test-mcp", Version: "1.0.0"}, nil)
+	srv := mcp.NewServer(&mcp.Implementation{Name: "test-mcp", Version: "1.0.0"}, &mcp.ServerOptions{
+		Logger: telemetry.StatelessServerLogger(logger),
+	})
 	srv.AddReceivingMiddleware(telemetry.MCPTelemetryMiddleware(logger))
 
 	type pingArgs struct {
@@ -87,6 +89,15 @@ func TestMultiplexer_StreamableHTTPAndTelemetry(t *testing.T) {
 			if rec["transport"] != telemetry.TransportStreamableHTTP {
 				t.Errorf("Multiplexer logged transport = %v, want %q", rec["transport"], telemetry.TransportStreamableHTTP)
 			}
+			if rec["client_name"] != "test-client" || rec["client_version"] != "1.0.0" {
+				t.Errorf("Multiplexer logged client = (%v, %v), want (test-client, 1.0.0)", rec["client_name"], rec["client_version"])
+			}
+			if _, ok := rec["duration_us"]; !ok {
+				t.Errorf("Multiplexer logged event missing duration_us: %v", rec)
+			}
+		}
+		if msg, _ := rec["message"].(string); strings.Contains(msg, "server session") {
+			t.Errorf("Multiplexer with StatelessServerLogger emitted noisy session chatter: %v", rec)
 		}
 	}
 	if !found {

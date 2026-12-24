@@ -66,7 +66,7 @@ func NewMultiplexer(getServer func(*http.Request) *mcp.Server, opts *Multiplexer
 		sseHandler:             mcp.NewSSEHandler(getServer, nil),
 		streamableHandler: mcp.NewStreamableHTTPHandler(getServer, &mcp.StreamableHTTPOptions{
 			Stateless:                    true,
-			Logger:                       logger,
+			Logger:                       telemetry.StatelessServerLogger(logger),
 			PropagateRequestCancellation: true,
 			StreamKeepAlive:              cfg.StreamKeepAlive,
 			OnRequestSummary: func(ctx context.Context, summary mcp.StreamableHTTPRequestSummary) {
@@ -91,6 +91,9 @@ func (m *Multiplexer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := telemetry.ContextWithLogger(r.Context(), telemetry.RequestLogger(r, reqOpts...))
 	if protoVer := strings.TrimSpace(r.Header.Get("MCP-Protocol-Version")); protoVer != "" {
 		ctx = telemetry.ContextWithProtocolVersion(ctx, protoVer)
+	}
+	if uaProduct := telemetry.UserAgentProduct(r.UserAgent()); uaProduct != "" {
+		ctx = telemetry.ContextWithClientFallback(ctx, uaProduct)
 	}
 
 	if !m.disableXAccelBuffering && r.Method == http.MethodGet {

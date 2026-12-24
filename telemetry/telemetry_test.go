@@ -34,6 +34,44 @@ func TestNewCloudLoggingLogger_SeverityAndMessage(t *testing.T) {
 	}
 }
 
+func TestStatelessServerLogger_DropsInfoKeepsWarn(t *testing.T) {
+	var buf bytes.Buffer
+	base := NewCloudLoggingLogger(&buf, slog.LevelInfo)
+	srvLogger := StatelessServerLogger(base)
+
+	srvLogger.Info("server session connected")
+	if buf.Len() != 0 {
+		t.Errorf("StatelessServerLogger logged INFO record: %s", buf.String())
+	}
+
+	srvLogger.With("component", "sdk").Warn("unexpected transport error")
+	var rec map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &rec); err != nil {
+		t.Fatalf("StatelessServerLogger WARN JSON unmarshal failed: %v", err)
+	}
+	if rec["severity"] != "WARNING" || rec["component"] != "sdk" {
+		t.Errorf("StatelessServerLogger WARN record = %v, want severity=WARNING component=sdk", rec)
+	}
+}
+
+func TestUserAgentProduct(t *testing.T) {
+	tests := []struct {
+		ua   string
+		want string
+	}{
+		{"curl/8.7.1", "curl"},
+		{"opencode/2.5.1 (darwin; arm64)", "opencode"},
+		{"Go-http-client/1.1", "Go-http-client"},
+		{"", ""},
+		{"  custom-agent\r\n/1.0", "custom-agent"},
+	}
+	for _, tc := range tests {
+		if got := UserAgentProduct(tc.ua); got != tc.want {
+			t.Errorf("UserAgentProduct(%q) = %q, want %q", tc.ua, got, tc.want)
+		}
+	}
+}
+
 func TestNormalizeTraceID(t *testing.T) {
 	tests := []struct {
 		raw    string
@@ -94,10 +132,19 @@ func TestMCPTelemetryMiddleware_EmitsCanonicalEvent(t *testing.T) {
 	ctx := ContextWithLogger(context.Background(), logger)
 	ctx = ContextWithTransport(ctx, TransportStreamableHTTP)
 	ctx = ContextWithProtocolVersion(ctx, "2026-07-28")
+	ctx = ContextWithClientFallback(ctx, "curl")
 
-	// Verify tool name extraction with CallToolRequest.
+	// 1. MCP 2026-07-28 _meta clientInfo takes precedence over User-Agent fallback.
 	req := &mcp.CallToolRequest{
-		Params: &mcp.CallToolParamsRaw{Name: "dictionary_lookup"},
+		Params: &mcp.CallToolParamsRaw{
+			Meta: mcp.Meta{
+				clientInfoMetaKey: map[string]any{
+					"name":    "opencode",
+					"version": "2.5.1",
+				},
+			},
+			Name: "dictionary_lookup",
+		},
 	}
 	if _, err := handler(ctx, "tools/call", req); err != nil {
 		t.Fatalf("MCPTelemetryMiddleware(tools/call) returned error: %v", err)
@@ -113,6 +160,12 @@ func TestMCPTelemetryMiddleware_EmitsCanonicalEvent(t *testing.T) {
 	if rec["tool"] != "dictionary_lookup" {
 		t.Errorf("MCPTelemetryMiddleware tool = %v, want %q", rec["tool"], "dictionary_lookup")
 	}
+	if rec["client_name"] != "opencode" || rec["client_version"] != "2.5.1" {
+		t.Errorf("MCPTelemetryMiddleware clientInfo = (%v, %v), want (opencode, 2.5.1)", rec["client_name"], rec["client_version"])
+	}
+	if _, ok := rec["duration_us"]; !ok {
+		t.Errorf("MCPTelemetryMiddleware missing duration_us field: %v", rec)
+	}
 	if rec["transport"] != TransportStreamableHTTP {
 		t.Errorf("MCPTelemetryMiddleware transport = %v, want %q", rec["transport"], TransportStreamableHTTP)
 	}
@@ -123,7 +176,26 @@ func TestMCPTelemetryMiddleware_EmitsCanonicalEvent(t *testing.T) {
 		t.Errorf("MCPTelemetryMiddleware ok = %v, want true", rec["ok"])
 	}
 
-	// Verify IsError tool results elevate severity to WARNING.
+	// 2. When clientInfo is absent, User-Agent fallback populates client_name.
+	buf.Reset()
+	bareReq := &mcp.CallToolRequest{
+		Params: &mcp.CallToolParamsRaw{Name: "dictionary_lookup"},
+	}
+	if _, err := handler(ctx, "tools/call", bareReq); err != nil {
+		t.Fatalf("MCPTelemetryMiddleware(fallback) returned error: %v", err)
+	}
+	var fbRec map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &fbRec); err != nil {
+		t.Fatalf("MCPTelemetryMiddleware fallback unmarshal failed: %v", err)
+	}
+	if fbRec["client_name"] != "curl" {
+		t.Errorf("MCPTelemetryMiddleware fallback client_name = %v, want %q", fbRec["client_name"], "curl")
+	}
+	if _, hasVer := fbRec["client_version"]; hasVer {
+		t.Errorf("MCPTelemetryMiddleware fallback should not emit client_version: %v", fbRec["client_version"])
+	}
+
+	// 3. IsError tool results elevate severity to WARNING.
 	buf.Reset()
 	errHandler := mw(func(_ context.Context, _ string, _ mcp.Request) (mcp.Result, error) {
 		return &mcp.CallToolResult{IsError: true}, nil
@@ -135,6 +207,5 @@ func TestMCPTelemetryMiddleware_EmitsCanonicalEvent(t *testing.T) {
 		t.Errorf("MCPTelemetryMiddleware(IsError) log = %s, want WARNING severity", buf.String())
 	}
 
-	// Confirm sdkauth.TokenInfo integration compiles cleanly against go-sdk/auth.
 	_ = sdkauth.TokenInfoFromContext(ctx)
 }

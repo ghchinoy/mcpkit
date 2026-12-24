@@ -1,7 +1,7 @@
 // Package telemetry provides Cloud Logging compatible JSON slog formatting,
 // X-Cloud-Trace-Context correlation, canonical MCP receiving middleware
-// (event="mcp_request_completed"), and an opt-in ServerHooks extension seam
-// for downstream OpenTelemetry instrumentation.
+// (event="mcp_request_completed"), stateless server log-level filtering, and
+// an opt-in ServerHooks extension seam for downstream OpenTelemetry wiring.
 package telemetry
 
 import (
@@ -24,6 +24,9 @@ const (
 
 	// TransportLegacySSE identifies the deprecated MCP SSE transport.
 	TransportLegacySSE = "sse"
+
+	clientInfoMetaKey    = "io.modelcontextprotocol/clientInfo"
+	maxClientFieldLength = 64
 )
 
 // ServerHooks defines optional extension seams so downstream servers can attach
@@ -79,6 +82,45 @@ func cloudLoggingSeverity(level slog.Level) string {
 	default:
 		return "ERROR"
 	}
+}
+
+type minLevelHandler struct {
+	next slog.Handler
+	min  slog.Level
+}
+
+func (h *minLevelHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	return level >= h.min && h.next.Enabled(ctx, level)
+}
+
+func (h *minLevelHandler) Handle(ctx context.Context, r slog.Record) error {
+	return h.next.Handle(ctx, r)
+}
+
+func (h *minLevelHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return &minLevelHandler{next: h.next.WithAttrs(attrs), min: h.min}
+}
+
+func (h *minLevelHandler) WithGroup(name string) slog.Handler {
+	return &minLevelHandler{next: h.next.WithGroup(name), min: h.min}
+}
+
+// WithMinLevel returns a logger backed by base's handler that drops records
+// below min while preserving base's formatting and attributes.
+func WithMinLevel(base *slog.Logger, min slog.Level) *slog.Logger {
+	if base == nil {
+		base = slog.Default()
+	}
+	return slog.New(&minLevelHandler{next: base.Handler(), min: min})
+}
+
+// StatelessServerLogger returns a LevelWarn wrapper around base suitable for
+// mcp.ServerOptions.Logger and mcp.StreamableHTTPOptions.Logger in stateless
+// deployments. It suppresses ephemeral per-request "server session connected /
+// disconnected" INFO chatter while keeping canonical mcp_request_completed
+// events on base at INFO.
+func StatelessServerLogger(base *slog.Logger) *slog.Logger {
+	return WithMinLevel(base, slog.LevelWarn)
 }
 
 // NormalizeTraceID validates that raw is a 32-character non-zero hexadecimal
@@ -203,6 +245,7 @@ const (
 	loggerContextKey contextKey = iota
 	transportContextKey
 	protocolVersionContextKey
+	clientFallbackContextKey
 )
 
 // ContextWithLogger attaches a request-scoped slog.Logger to ctx.
@@ -254,6 +297,102 @@ func ProtocolVersionFromContext(ctx context.Context) string {
 	return ""
 }
 
+// ContextWithClientFallback attaches a low-cardinality fallback client label
+// (typically derived via UserAgentProduct) used by MCPTelemetryMiddleware only
+// when MCP clientInfo is absent (such as curl probes or 2025-xx stateless calls).
+func ContextWithClientFallback(ctx context.Context, name string) context.Context {
+	clean := sanitizeClientField(name)
+	if clean == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, clientFallbackContextKey, clean)
+}
+
+// ClientFallbackFromContext retrieves the fallback client label recorded on ctx.
+func ClientFallbackFromContext(ctx context.Context) string {
+	if ctx != nil {
+		if v, ok := ctx.Value(clientFallbackContextKey).(string); ok {
+			return v
+		}
+	}
+	return ""
+}
+
+// UserAgentProduct extracts the sanitized first product token (before "/" or
+// whitespace) from an HTTP User-Agent header (e.g. "curl/8.7.1" -> "curl").
+func UserAgentProduct(userAgent string) string {
+	s := strings.TrimSpace(userAgent)
+	if s == "" {
+		return ""
+	}
+	if i := strings.IndexAny(s, " \t/"); i >= 0 {
+		s = s[:i]
+	}
+	return sanitizeClientField(s)
+}
+
+func sanitizeClientField(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(min(len(s), maxClientFieldLength))
+	for i := range len(s) {
+		c := s[i]
+		if c < 0x20 || c >= 0x7f {
+			continue
+		}
+		b.WriteByte(c)
+		if b.Len() >= maxClientFieldLength {
+			break
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func extractClientInfo(req mcp.Request) (string, string) {
+	if req == nil {
+		return "", ""
+	}
+	if params := req.GetParams(); params != nil {
+		// 1. MCP 2026-07-28 per-request _meta["io.modelcontextprotocol/clientInfo"].
+		if meta := params.GetMeta(); meta != nil {
+			if name, ver := parseClientInfoValue(meta[clientInfoMetaKey]); name != "" {
+				return name, ver
+			}
+		}
+		// 2. initialize RPC params carry ClientInfo directly.
+		if initParams, ok := params.(*mcp.InitializeParams); ok && initParams != nil && initParams.ClientInfo != nil {
+			return sanitizeClientField(initParams.ClientInfo.Name), sanitizeClientField(initParams.ClientInfo.Version)
+		}
+	}
+	// 3. Stateful or legacy SSE ServerSession initialize state.
+	if ss, ok := req.GetSession().(*mcp.ServerSession); ok && ss != nil {
+		if initParams := ss.InitializeParams(); initParams != nil && initParams.ClientInfo != nil {
+			return sanitizeClientField(initParams.ClientInfo.Name), sanitizeClientField(initParams.ClientInfo.Version)
+		}
+	}
+	return "", ""
+}
+
+func parseClientInfoValue(v any) (string, string) {
+	switch ci := v.(type) {
+	case map[string]any:
+		name, _ := ci["name"].(string)
+		ver, _ := ci["version"].(string)
+		return sanitizeClientField(name), sanitizeClientField(ver)
+	case *mcp.Implementation:
+		if ci == nil {
+			return "", ""
+		}
+		return sanitizeClientField(ci.Name), sanitizeClientField(ci.Version)
+	case mcp.Implementation:
+		return sanitizeClientField(ci.Name), sanitizeClientField(ci.Version)
+	}
+	return "", ""
+}
+
 // MCPTelemetryMiddleware returns a go-sdk receiving middleware that emits one
 // canonical structured completion event (event="mcp_request_completed") across
 // both Streamable HTTP and legacy SSE transports.
@@ -262,7 +401,7 @@ func MCPTelemetryMiddleware(fallbackLogger *slog.Logger) mcp.Middleware {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 			start := time.Now()
 			res, err := next(ctx, method, req)
-			durationMs := time.Since(start).Milliseconds()
+			elapsed := time.Since(start)
 
 			isError := err != nil
 			if !isError {
@@ -275,13 +414,25 @@ func MCPTelemetryMiddleware(fallbackLogger *slog.Logger) mcp.Middleware {
 				"event", "mcp_request_completed",
 				"method", method,
 				"transport", TransportFromContext(ctx),
-				"duration_ms", durationMs,
+				"duration_ms", elapsed.Milliseconds(),
+				"duration_us", elapsed.Microseconds(),
 				"is_error", isError,
 				"ok", !isError,
 			}
 
 			if protoVer := ProtocolVersionFromContext(ctx); protoVer != "" {
 				attrs = append(attrs, "protocol_version", protoVer)
+			}
+
+			clientName, clientVersion := extractClientInfo(req)
+			if clientName == "" {
+				clientName = ClientFallbackFromContext(ctx)
+			}
+			if clientName != "" {
+				attrs = append(attrs, "client_name", clientName)
+			}
+			if clientVersion != "" {
+				attrs = append(attrs, "client_version", clientVersion)
 			}
 
 			if req != nil {
