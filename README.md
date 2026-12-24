@@ -2,16 +2,17 @@
 
 Reusable, zero-framework Go building blocks for production Model Context Protocol (MCP) servers built on `github.com/modelcontextprotocol/go-sdk`.
 
-`mcpkit` depends strictly on the Go standard library and `github.com/modelcontextprotocol/go-sdk`. It ships no CLI framework, no JWT library lock-in, no cloud SDKs, and no OpenTelemetry exporter dependencies.
+`mcpkit` depends strictly on the Go standard library, `github.com/modelcontextprotocol/go-sdk`, and `go.yaml.in/yaml/v3` (zero transitive dependencies, used by `skills` for verbatim SEP-2640 YAML frontmatter parsing). It ships no CLI framework, no JWT library lock-in, no cloud SDKs, and no OpenTelemetry exporter dependencies.
 
 ## Packages
 
 | Package | Purpose |
 | :--- | :--- |
-| `netsec` | SSRF-safe `http.Client` dialer (`SafeHTTPClient`), right-to-left `TRUSTED_PROXY_HOPS` `ClientIP` extraction, bounded per-IP token-bucket `IPRateLimiter`, and `MaxBodyBytes` middleware. Depends on Go stdlib only. |
+| `netsec` | SSRF-safe `http.Client` dialer (`SafeHTTPClient`), right-to-left `TRUSTED_PROXY_HOPS` `ClientIP` extraction, bounded IPv6 `/64` O(1) LRU `IPRateLimiter`, and `MaxBodyBytes` middleware. Depends on Go stdlib only. |
 | `telemetry` | Google Cloud Logging compatible JSON `slog` formatter (`K_SERVICE` / `LOG_FORMAT=json`), `X-Cloud-Trace-Context` trace correlation, canonical `MCPTelemetryMiddleware` (`event="mcp_request_completed"`), and an opt-in `ServerHooks` seam for OpenTelemetry. |
 | `transport` | Dual-transport `Multiplexer` (`Stateless: true` Streamable HTTP with SEP-2243 `MCP-Protocol-Version` routing plus legacy SSE fallback with `GET`-only `X-Mcp-Force-Sse` and `StreamKeepAlive`), and `NewHTTPServer` (`WriteTimeout: 0`). |
-| `authutil` | Generic per-tool `RequireScope[In, Out]` gating on `go-sdk/auth`, SSRF-safe CIMD metadata resolution (`FetchCIMD`), RFC 8252 loopback redirect validation, RFC 8707 resource matching, and `RequestBaseURL`. |
+| `authutil` | Generic per-tool `RequireScope[In, Out]` gating on `go-sdk/auth`, SSRF-safe CIMD metadata resolution (`FetchCIMD`), RFC 8252 loopback redirect validation, RFC 8707 resource matching, and `RequestBaseURLWithProxyHops`. |
+| `skills` | SEP-2640 (`io.modelcontextprotocol/skills`) Agent Skills adapter over any `fs.FS`: verbatim YAML frontmatter rendering, SHA-256 digests and sizes, `skills/list`, `skills/get`, optional `resources/directory/read`, and `skill://` `resources/read` handlers. |
 
 ## Installation
 
