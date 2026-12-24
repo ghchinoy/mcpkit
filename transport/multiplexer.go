@@ -1,0 +1,144 @@
+// Package transport provides a dual-transport MCP HTTP multiplexer (stateless
+// Streamable HTTP plus legacy SSE fallback) and an HTTP server constructor
+// configured with WriteTimeout: 0 for long-lived MCP streams.
+package transport
+
+import (
+	"context"
+	"log/slog"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/ghchinoy/mcpkit/telemetry"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+// DefaultStreamKeepAlive is the default SSE comment heartbeat interval used
+// by StreamableHTTPHandler without issuing server-to-client JSON-RPC pings.
+const DefaultStreamKeepAlive = 25 * time.Second
+
+// MultiplexerOptions configures NewMultiplexer.
+type MultiplexerOptions struct {
+	Logger                 *slog.Logger
+	TrustedProxyHops       int
+	TraceProjectID         string
+	StreamKeepAlive        time.Duration
+	DisableXAccelBuffering bool
+}
+
+// Multiplexer routes incoming HTTP requests to either the stateless Streamable
+// HTTP transport (MCP 2026-07-28 and 2025-xx clients) or the legacy SSE
+// transport during its SEP-2596 deprecation window.
+type Multiplexer struct {
+	logger                 *slog.Logger
+	trustedProxyHops       int
+	traceProjectID         string
+	disableXAccelBuffering bool
+	sseHandler             http.Handler
+	streamableHandler      http.Handler
+}
+
+// NewMultiplexer creates a dual-transport MCP HTTP handler configured with
+// Stateless: true, PropagateRequestCancellation: true, StreamKeepAlive, and
+// debug-level OnRequestSummary logging.
+func NewMultiplexer(getServer func(*http.Request) *mcp.Server, opts *MultiplexerOptions) *Multiplexer {
+	var cfg MultiplexerOptions
+	if opts != nil {
+		cfg = *opts
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	if cfg.StreamKeepAlive <= 0 {
+		cfg.StreamKeepAlive = DefaultStreamKeepAlive
+	}
+	if cfg.TrustedProxyHops < 0 {
+		cfg.TrustedProxyHops = 0
+	}
+
+	logger := cfg.Logger
+	return &Multiplexer{
+		logger:                 logger,
+		trustedProxyHops:       cfg.TrustedProxyHops,
+		traceProjectID:         cfg.TraceProjectID,
+		disableXAccelBuffering: cfg.DisableXAccelBuffering,
+		sseHandler:             mcp.NewSSEHandler(getServer, nil),
+		streamableHandler: mcp.NewStreamableHTTPHandler(getServer, &mcp.StreamableHTTPOptions{
+			Stateless:                    true,
+			Logger:                       logger,
+			PropagateRequestCancellation: true,
+			StreamKeepAlive:              cfg.StreamKeepAlive,
+			OnRequestSummary: func(ctx context.Context, summary mcp.StreamableHTTPRequestSummary) {
+				telemetry.LoggerFromContext(ctx, logger).Debug("mcp streamable pre-dispatch summary",
+					"method", summary.Method,
+					"is_notification", summary.IsNotification,
+					"is_response", summary.IsResponse,
+				)
+			},
+		}),
+	}
+}
+
+func (m *Multiplexer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	reqOpts := []telemetry.RequestLoggerOption{
+		telemetry.WithBaseLogger(m.logger),
+		telemetry.WithTrustedProxyHops(m.trustedProxyHops),
+	}
+	if m.traceProjectID != "" {
+		reqOpts = append(reqOpts, telemetry.WithTraceProjectID(m.traceProjectID))
+	}
+	ctx := telemetry.ContextWithLogger(r.Context(), telemetry.RequestLogger(r, reqOpts...))
+	if protoVer := strings.TrimSpace(r.Header.Get("MCP-Protocol-Version")); protoVer != "" {
+		ctx = telemetry.ContextWithProtocolVersion(ctx, protoVer)
+	}
+
+	if !m.disableXAccelBuffering && r.Method == http.MethodGet {
+		w.Header().Set("X-Accel-Buffering", "no")
+	}
+
+	// 1. Allow GET clients to explicitly force legacy SSE mode via header.
+	//    Restricted to GET so Streamable-HTTP POST handshakes are never misrouted.
+	if r.Method == http.MethodGet && strings.EqualFold(r.Header.Get("X-Mcp-Force-Sse"), "true") {
+		m.sseHandler.ServeHTTP(w, r.WithContext(telemetry.ContextWithTransport(ctx, telemetry.TransportLegacySSE)))
+		return
+	}
+
+	// 2. Check for legacy SSE sessionId query parameter (case-insensitive).
+	hasSessionID := false
+	for k := range r.URL.Query() {
+		if strings.EqualFold(k, "sessionid") {
+			hasSessionID = true
+			break
+		}
+	}
+
+	// 3. Route to Streamable HTTP for SEP-2243 protocol headers, session headers,
+	//    DELETE session termination, or stateless POST without legacy sessionId.
+	if r.Header.Get("MCP-Protocol-Version") != "" ||
+		r.Header.Get("Mcp-Session-Id") != "" ||
+		r.Method == http.MethodDelete ||
+		(r.Method == http.MethodPost && !hasSessionID) {
+		m.streamableHandler.ServeHTTP(w, r.WithContext(telemetry.ContextWithTransport(ctx, telemetry.TransportStreamableHTTP)))
+		return
+	}
+
+	// 4. Default fallback: Legacy Server-Sent Events (GET stream or POST with sessionId).
+	m.sseHandler.ServeHTTP(w, r.WithContext(telemetry.ContextWithTransport(ctx, telemetry.TransportLegacySSE)))
+}
+
+// NewHTTPServer returns an *http.Server tuned for dual-transport MCP servers.
+// WriteTimeout is intentionally 0 so long-lived subscriptions/listen and legacy
+// GET /sse streams are not forcibly severed after a fixed write deadline;
+// per-request cancellation (PropagateRequestCancellation) and StreamKeepAlive
+// govern stream lifetimes instead.
+func NewHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      0,
+		IdleTimeout:       120 * time.Second,
+	}
+}
