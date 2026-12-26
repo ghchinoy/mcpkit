@@ -199,6 +199,30 @@ func WithTraceProjectID(projectID string) RequestLoggerOption {
 	}
 }
 
+// NewRequestLoggerFunc pre-resolves immutable logger configuration (base
+// logger, trusted proxy hops, and Cloud Trace project ID) once at startup and
+// returns a low-allocation per-request logger builder.
+func NewRequestLoggerFunc(opts ...RequestLoggerOption) func(*http.Request) *slog.Logger {
+	cfg := requestLoggerConfig{}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	base := cfg.base
+	if base == nil {
+		base = slog.Default()
+	}
+	proj := cfg.traceProjectID
+	if !cfg.traceProjectSet {
+		proj = defaultTraceProjectID()
+	}
+	hops := cfg.trustedProxyHops
+	return func(r *http.Request) *slog.Logger {
+		return buildRequestLogger(base, r, hops, proj)
+	}
+}
+
 // RequestLogger returns a slog.Logger enriched with remoteIP, path, and
 // Cloud Trace correlation fields extracted from X-Cloud-Trace-Context when valid.
 func RequestLogger(r *http.Request, opts ...RequestLoggerOption) *slog.Logger {
@@ -212,18 +236,16 @@ func RequestLogger(r *http.Request, opts ...RequestLoggerOption) *slog.Logger {
 	if base == nil {
 		base = slog.Default()
 	}
-	if r == nil {
-		return base
-	}
-
 	proj := cfg.traceProjectID
 	if !cfg.traceProjectSet {
 		proj = defaultTraceProjectID()
 	}
+	return buildRequestLogger(base, r, cfg.trustedProxyHops, proj)
+}
 
-	attrs := []any{
-		"remoteIP", netsec.ClientIP(r, cfg.trustedProxyHops),
-		"path", r.URL.Path,
+func buildRequestLogger(base *slog.Logger, r *http.Request, hops int, proj string) *slog.Logger {
+	if r == nil {
+		return base
 	}
 	if traceHeader := strings.TrimSpace(r.Header.Get("X-Cloud-Trace-Context")); traceHeader != "" {
 		traceID, _, _ := strings.Cut(traceHeader, "/")
@@ -233,10 +255,17 @@ func RequestLogger(r *http.Request, opts ...RequestLoggerOption) *slog.Logger {
 				key = "logging.googleapis.com/trace"
 				val = "projects/" + proj + "/traces/" + traceID
 			}
-			attrs = append(attrs, key, val)
+			return base.With(
+				"remoteIP", netsec.ClientIP(r, hops),
+				"path", r.URL.Path,
+				key, val,
+			)
 		}
 	}
-	return base.With(attrs...)
+	return base.With(
+		"remoteIP", netsec.ClientIP(r, hops),
+		"path", r.URL.Path,
+	)
 }
 
 type contextKey int
@@ -335,6 +364,19 @@ func sanitizeClientField(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
+	}
+	clean := len(s) <= maxClientFieldLength
+	if clean {
+		for i := range len(s) {
+			c := s[i]
+			if c < 0x20 || c >= 0x7f {
+				clean = false
+				break
+			}
+		}
+		if clean {
+			return s
+		}
 	}
 	var b strings.Builder
 	b.Grow(min(len(s), maxClientFieldLength))

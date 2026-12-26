@@ -53,20 +53,41 @@ func ClientIP(r *http.Request, trustedProxyHops int) string {
 		return "unknown"
 	}
 	if trustedProxyHops > 0 {
-		var parts []string
-		for _, hdr := range r.Header.Values("X-Forwarded-For") {
-			for part := range strings.SplitSeq(hdr, ",") {
-				parts = append(parts, strings.TrimSpace(part))
-			}
-		}
-		if len(parts) >= trustedProxyHops {
-			candidate := parts[len(parts)-trustedProxyHops]
+		if candidate, ok := nthRightmostHeaderValue(r.Header.Values("X-Forwarded-For"), trustedProxyHops); ok {
 			if ip := net.ParseIP(candidate); ip != nil {
 				return ip.String()
 			}
 		}
 	}
 	return RemoteAddrIP(r.RemoteAddr)
+}
+
+// nthRightmostHeaderValue returns the n-th comma-separated entry from the right
+// across one or more HTTP header values without allocating intermediate slices.
+func nthRightmostHeaderValue(headers []string, n int) (string, bool) {
+	if n <= 0 {
+		return "", false
+	}
+	remaining := n
+	for i := len(headers) - 1; i >= 0; i-- {
+		s := headers[i]
+		for {
+			comma := strings.LastIndexByte(s, ',')
+			part := s
+			if comma >= 0 {
+				part = s[comma+1:]
+			}
+			remaining--
+			if remaining == 0 {
+				return strings.TrimSpace(part), true
+			}
+			if comma < 0 {
+				break
+			}
+			s = s[:comma]
+		}
+	}
+	return "", false
 }
 
 // RemoteAddrIP extracts and validates the IP address portion of an HTTP

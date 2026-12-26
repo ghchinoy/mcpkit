@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/ghchinoy/mcpkit/netsec"
 	sdkauth "github.com/modelcontextprotocol/go-sdk/auth"
@@ -89,24 +90,32 @@ func RequireScopeWithFallback[In, Out any](
 	}
 }
 
+var defaultCIMDClient = sync.OnceValue(func() *http.Client {
+	c := netsec.SafeHTTPClient()
+	c.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return errors.New("CIMD endpoint redirect blocked")
+	}
+	return c
+})
+
 // FetchCIMD resolves and validates an OAuth Client ID Metadata Document from
 // an HTTPS URL. Per OAuth CIMD rules, URLs containing userinfo, fragments, or
 // dot-segments are rejected, and HTTP redirects are refused so cross-origin
-// redirects cannot spoof client metadata. When client is nil,
-// netsec.SafeHTTPClient() is used to enforce SSRF protections.
+// redirects cannot spoof client metadata. When client is nil, a shared pooled
+// netsec.SafeHTTPClient() instance is reused across calls.
 func FetchCIMD(ctx context.Context, client *http.Client, metadataURL string) (ClientMetadata, error) {
 	if !isValidCIMDURL(metadataURL) {
 		return ClientMetadata{}, fmt.Errorf("invalid CIMD client_id URL %q", metadataURL)
 	}
-	baseClient := client
-	if baseClient == nil {
-		baseClient = netsec.SafeHTTPClient()
-	}
-	// Copy client struct to block HTTP redirects on CIMD resolution without
-	// mutating the caller's *http.Client.
-	noRedirectClient := *baseClient
-	noRedirectClient.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
-		return errors.New("CIMD endpoint redirect blocked")
+	httpClient := defaultCIMDClient()
+	if client != nil {
+		// Copy client struct to block HTTP redirects on CIMD resolution without
+		// mutating the caller's *http.Client or rebuilding its Transport.
+		copied := *client
+		copied.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+			return errors.New("CIMD endpoint redirect blocked")
+		}
+		httpClient = &copied
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, metadataURL, nil)
@@ -115,7 +124,7 @@ func FetchCIMD(ctx context.Context, client *http.Client, metadataURL string) (Cl
 	}
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := noRedirectClient.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return ClientMetadata{}, fmt.Errorf("fetching CIMD metadata: %w", err)
 	}
@@ -173,13 +182,26 @@ func hasDotSegment(p string) bool {
 }
 
 // ClientAllowsRedirectURI reports whether any registered URI matches redirectURI
-// using RFC 8252 loopback port-agnostic matching.
+// using RFC 8252 loopback port-agnostic matching. The candidate redirectURI is
+// validated and parsed once before iterating registered URIs.
 func ClientAllowsRedirectURI(registered []string, redirectURI string) bool {
-	if !IsValidRedirectURIFormat(redirectURI) {
+	actURL, ok := parseValidRedirectURI(redirectURI)
+	if !ok {
 		return false
 	}
+	actIsHTTPLoopback := strings.EqualFold(actURL.Scheme, "http") && isLoopbackHost(actURL.Hostname())
 	for _, allowed := range registered {
-		if ValidateRedirectURI(allowed, redirectURI) {
+		if allowed == redirectURI {
+			return true
+		}
+		if !actIsHTTPLoopback {
+			continue
+		}
+		expURL, ok := parseValidRedirectURI(allowed)
+		if !ok {
+			continue
+		}
+		if matchLoopbackURLs(expURL, actURL) {
 			return true
 		}
 	}
@@ -191,26 +213,31 @@ func ClientAllowsRedirectURI(registered []string, redirectURI string) bool {
 // reverse-DNS custom native-app scheme (RFC 8252 §7.1). Fragments, userinfo,
 // dot-segments, and unsafe schemes are rejected.
 func IsValidRedirectURIFormat(rawURI string) bool {
+	_, ok := parseValidRedirectURI(rawURI)
+	return ok
+}
+
+func parseValidRedirectURI(rawURI string) (*url.URL, bool) {
 	if rawURI == "" || strings.Contains(rawURI, "#") {
-		return false
+		return nil, false
 	}
 	u, err := url.Parse(rawURI)
 	if err != nil || u.Scheme == "" || u.User != nil || u.Fragment != "" {
-		return false
+		return nil, false
 	}
 	if hasDotSegment(u.Path) || hasDotSegment(u.RawPath) {
-		return false
+		return nil, false
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme == "https" {
-		return isValidHostHeader(u.Host)
+		return u, isValidHostHeader(u.Host)
 	}
 	if scheme == "http" {
-		return isValidHostHeader(u.Host) && isLoopbackHost(u.Hostname())
+		return u, isValidHostHeader(u.Host) && isLoopbackHost(u.Hostname())
 	}
 	// RFC 8252 §7.1 private-use URI scheme: reverse-DNS format with at least
 	// one dot (e.g. "com.example.app:/callback"), rejecting javascript/data/file/ftp.
-	return isReverseDNSScheme(scheme)
+	return u, isReverseDNSScheme(scheme)
 }
 
 func isReverseDNSScheme(scheme string) bool {
@@ -231,18 +258,24 @@ func isReverseDNSScheme(scheme string) bool {
 // agnosticism strictly for http:// on localhost, 127.0.0.1, and ::1. Query
 // strings, paths, and userinfo/fragment rules are enforced strictly.
 func ValidateRedirectURI(expected, actual string) bool {
-	if !IsValidRedirectURIFormat(expected) || !IsValidRedirectURIFormat(actual) {
+	expURL, ok := parseValidRedirectURI(expected)
+	if !ok {
 		return false
 	}
 	if expected == actual {
 		return true
 	}
-	expURL, err1 := url.Parse(expected)
-	actURL, err2 := url.Parse(actual)
-	if err1 != nil || err2 != nil {
+	if !strings.EqualFold(expURL.Scheme, "http") || !isLoopbackHost(expURL.Hostname()) {
 		return false
 	}
-	// RFC 8252 §7.3 loopback port-agnostic matching applies strictly to HTTP.
+	actURL, ok := parseValidRedirectURI(actual)
+	if !ok {
+		return false
+	}
+	return matchLoopbackURLs(expURL, actURL)
+}
+
+func matchLoopbackURLs(expURL, actURL *url.URL) bool {
 	if !strings.EqualFold(expURL.Scheme, "http") || !strings.EqualFold(actURL.Scheme, "http") {
 		return false
 	}

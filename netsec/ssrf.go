@@ -96,6 +96,16 @@ func SafeHTTPClient(opts ...SafeHTTPClientOption) *http.Client {
 		}
 	}
 
+	tr := &http.Transport{
+		DialContext:           SafeDialContext(cfg.DialTimeout),
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   10,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+
 	return &http.Client{
 		Timeout: cfg.Timeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -107,9 +117,7 @@ func SafeHTTPClient(opts ...SafeHTTPClientOption) *http.Client {
 			}
 			return nil
 		},
-		Transport: &http.Transport{
-			DialContext: SafeDialContext(cfg.DialTimeout),
-		},
+		Transport: tr,
 	}
 }
 

@@ -116,6 +116,21 @@ func TestRequestLogger_TraceCorrelation(t *testing.T) {
 	if rec["remoteIP"] != "203.0.113.77" {
 		t.Errorf("RequestLogger remoteIP = %v, want %q", rec["remoteIP"], "203.0.113.77")
 	}
+
+	buf.Reset()
+	factory := NewRequestLoggerFunc(
+		WithBaseLogger(base),
+		WithTrustedProxyHops(1),
+		WithTraceProjectID("demo-proj"),
+	)
+	factory(req).Info("via-factory")
+	var rec2 map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &rec2); err != nil {
+		t.Fatalf("NewRequestLoggerFunc JSON unmarshal failed: %v", err)
+	}
+	if rec2["logging.googleapis.com/trace"] != wantTrace || rec2["remoteIP"] != "203.0.113.77" {
+		t.Errorf("NewRequestLoggerFunc record = %v, want trace=%q remoteIP=203.0.113.77", rec2, wantTrace)
+	}
 }
 
 func TestMCPTelemetryMiddleware_EmitsCanonicalEvent(t *testing.T) {

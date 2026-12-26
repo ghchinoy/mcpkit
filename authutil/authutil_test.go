@@ -107,6 +107,15 @@ func TestValidateRedirectURI_AndFormat(t *testing.T) {
 	if !ClientAllowsRedirectURI([]string{"http://localhost:3000/cb"}, "http://127.0.0.1:41234/cb") {
 		t.Error("ClientAllowsRedirectURI(loopback alias) = false, want true")
 	}
+	if !ClientAllowsRedirectURI([]string{"https://a.example/cb", "https://b.example/cb"}, "https://b.example/cb") {
+		t.Error("ClientAllowsRedirectURI(exact HTTPS match) = false, want true")
+	}
+	if ClientAllowsRedirectURI([]string{"https://a.example/cb"}, "https://b.example/cb") {
+		t.Error("ClientAllowsRedirectURI(mismatched HTTPS) = true, want false")
+	}
+	if defaultCIMDClient() != defaultCIMDClient() {
+		t.Error("defaultCIMDClient returned distinct *http.Client instances, want pooled singleton")
+	}
 }
 
 func TestFetchCIMD(t *testing.T) {

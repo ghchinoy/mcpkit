@@ -31,9 +31,7 @@ type MultiplexerOptions struct {
 // HTTP transport (MCP 2026-07-28 and 2025-xx clients) or the legacy SSE
 // transport during its SEP-2596 deprecation window.
 type Multiplexer struct {
-	logger                 *slog.Logger
-	trustedProxyHops       int
-	traceProjectID         string
+	requestLogger          func(*http.Request) *slog.Logger
 	disableXAccelBuffering bool
 	sseHandler             http.Handler
 	streamableHandler      http.Handler
@@ -58,10 +56,16 @@ func NewMultiplexer(getServer func(*http.Request) *mcp.Server, opts *Multiplexer
 	}
 
 	logger := cfg.Logger
+	reqOpts := []telemetry.RequestLoggerOption{
+		telemetry.WithBaseLogger(logger),
+		telemetry.WithTrustedProxyHops(cfg.TrustedProxyHops),
+	}
+	if cfg.TraceProjectID != "" {
+		reqOpts = append(reqOpts, telemetry.WithTraceProjectID(cfg.TraceProjectID))
+	}
+
 	return &Multiplexer{
-		logger:                 logger,
-		trustedProxyHops:       cfg.TrustedProxyHops,
-		traceProjectID:         cfg.TraceProjectID,
+		requestLogger:          telemetry.NewRequestLoggerFunc(reqOpts...),
 		disableXAccelBuffering: cfg.DisableXAccelBuffering,
 		sseHandler:             mcp.NewSSEHandler(getServer, nil),
 		streamableHandler: mcp.NewStreamableHTTPHandler(getServer, &mcp.StreamableHTTPOptions{
@@ -81,14 +85,7 @@ func NewMultiplexer(getServer func(*http.Request) *mcp.Server, opts *Multiplexer
 }
 
 func (m *Multiplexer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	reqOpts := []telemetry.RequestLoggerOption{
-		telemetry.WithBaseLogger(m.logger),
-		telemetry.WithTrustedProxyHops(m.trustedProxyHops),
-	}
-	if m.traceProjectID != "" {
-		reqOpts = append(reqOpts, telemetry.WithTraceProjectID(m.traceProjectID))
-	}
-	ctx := telemetry.ContextWithLogger(r.Context(), telemetry.RequestLogger(r, reqOpts...))
+	ctx := telemetry.ContextWithLogger(r.Context(), m.requestLogger(r))
 	if protoVer := strings.TrimSpace(r.Header.Get("MCP-Protocol-Version")); protoVer != "" {
 		ctx = telemetry.ContextWithProtocolVersion(ctx, protoVer)
 	}

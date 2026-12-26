@@ -6,11 +6,15 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/ghchinoy/mcpkit/transport"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -92,6 +96,95 @@ func TestLoad_FrontmatterDigestsAndValidation(t *testing.T) {
 	}
 	if _, err := Load(badFS, &Options{Root: "skills"}); err == nil {
 		t.Error("Load(mismatched dir/name) err = nil, want error")
+	}
+}
+
+func TestLoad_RejectsSymlinksOutsideRoot(t *testing.T) {
+	outerDir := t.TempDir()
+	canary := filepath.Join(outerDir, "secret.txt")
+	if err := os.WriteFile(canary, []byte("TOP-SECRET"), 0o600); err != nil {
+		t.Fatalf("os.WriteFile(canary) failed: %v", err)
+	}
+
+	rootDir := t.TempDir()
+	skillDir := filepath.Join(rootDir, "skills", "demo")
+	if err := os.MkdirAll(skillDir, 0o750); err != nil {
+		t.Fatalf("os.MkdirAll(skillDir) failed: %v", err)
+	}
+	skillMD := []byte("---\nname: demo\ndescription: Symlink escape test.\n---\n# Demo\n")
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), skillMD, 0o600); err != nil {
+		t.Fatalf("os.WriteFile(SKILL.md) failed: %v", err)
+	}
+	if err := os.Symlink(canary, filepath.Join(skillDir, "leak.txt")); err != nil {
+		t.Fatalf("os.Symlink(leak.txt) failed: %v", err)
+	}
+
+	if _, err := Load(os.DirFS(rootDir), &Options{Root: "skills"}); err == nil || !strings.Contains(err.Error(), "symbolic link") {
+		t.Errorf("Load(symlink file) err = %v, want symbolic link rejection", err)
+	}
+}
+
+type oversizedStubFS struct {
+	openedOversized bool
+}
+
+func (f *oversizedStubFS) Open(name string) (fs.File, error) {
+	if name == "big/blob.bin" {
+		f.openedOversized = true
+		return nil, fs.ErrPermission
+	}
+	return nil, fs.ErrNotExist
+}
+
+type stubDirEntry struct {
+	name string
+	dir  bool
+	size int64
+}
+
+func (e stubDirEntry) Name() string               { return e.name }
+func (e stubDirEntry) IsDir() bool                { return e.dir }
+func (e stubDirEntry) Type() fs.FileMode          { return e.Mode().Type() }
+func (e stubDirEntry) Info() (fs.FileInfo, error) { return e, nil }
+func (e stubDirEntry) Size() int64                { return e.size }
+func (e stubDirEntry) Mode() fs.FileMode {
+	if e.dir {
+		return fs.ModeDir | 0o555
+	}
+	return 0o444
+}
+func (e stubDirEntry) ModTime() time.Time { return time.Time{} }
+func (e stubDirEntry) Sys() any           { return nil }
+
+func (f *oversizedStubFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	switch name {
+	case ".":
+		return []fs.DirEntry{stubDirEntry{name: "big", dir: true}}, nil
+	case "big":
+		return []fs.DirEntry{
+			stubDirEntry{name: "SKILL.md", size: 64},
+			stubDirEntry{name: "blob.bin", size: MaxSkillTotalBytes + 1024},
+		}, nil
+	default:
+		return nil, fs.ErrNotExist
+	}
+}
+
+func (f *oversizedStubFS) Stat(name string) (fs.FileInfo, error) {
+	if name == "." {
+		return stubDirEntry{name: ".", dir: true}, nil
+	}
+	return nil, fs.ErrNotExist
+}
+
+func TestLoad_EnforcesSizeLimitBeforeReadingFiles(t *testing.T) {
+	fsys := &oversizedStubFS{}
+	_, err := Load(fsys, nil)
+	if err == nil || !strings.Contains(err.Error(), "exceeds SEP-2640 limit") {
+		t.Fatalf("Load(oversizedStubFS) err = %v, want SEP-2640 size limit error", err)
+	}
+	if fsys.openedOversized {
+		t.Error("Load(oversizedStubFS) opened oversized file before enforcing size limit")
 	}
 }
 

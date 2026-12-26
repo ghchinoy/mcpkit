@@ -61,6 +61,10 @@ func TestSafeHTTPClient_BlocksLoopback(t *testing.T) {
 	defer srv.Close()
 
 	client := SafeHTTPClient(WithTimeout(2*time.Second), WithDialTimeout(time.Second))
+	tr, ok := client.Transport.(*http.Transport)
+	if !ok || !tr.ForceAttemptHTTP2 || tr.IdleConnTimeout == 0 {
+		t.Fatalf("SafeHTTPClient Transport = %#v, want HTTP/2 enabled and positive IdleConnTimeout", client.Transport)
+	}
 	resp, err := client.Get(srv.URL)
 	if err == nil {
 		resp.Body.Close()

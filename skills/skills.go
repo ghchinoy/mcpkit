@@ -15,6 +15,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"mime"
 	"path"
@@ -171,7 +172,16 @@ type storedFile struct {
 	description string
 	mimeType    string
 	data        []byte
+	text        string
+	isUTF8      bool
 	digest      string
+}
+
+type cachedFile struct {
+	data   []byte
+	text   string
+	isUTF8 bool
+	digest string
 }
 
 // Registry holds an immutable, pre-hashed catalog of Agent Skills loaded from
@@ -223,22 +233,34 @@ func Load(fsys fs.FS, opts *Options) (*Registry, error) {
 		}
 	}
 
-	// 1. Walk all regular files and discover every SKILL.md directory.
-	allFiles := make(map[string][]byte)
+	// 1. Pass 1: Walk metadata only (no file reads). Reject symlinks and
+	//    non-regular files, record sizes, and discover SKILL.md directories.
+	var allPaths []string
+	fileSizes := make(map[string]int64)
 	var skillDirs []string
 	err := fs.WalkDir(subFS, ".", func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			return fmt.Errorf("skill path %q is a symbolic link, which is not permitted", p)
+		}
 		if d.IsDir() {
 			return nil
 		}
-		data, err := fs.ReadFile(subFS, p)
+		if !d.Type().IsRegular() {
+			return fmt.Errorf("skill path %q is not a regular file", p)
+		}
+		info, err := d.Info()
 		if err != nil {
-			return fmt.Errorf("reading skill file %q: %w", p, err)
+			return fmt.Errorf("inspecting skill file %q: %w", p, err)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("skill path %q is not a regular file", p)
 		}
 		clean := path.Clean(p)
-		allFiles[clean] = data
+		allPaths = append(allPaths, clean)
+		fileSizes[clean] = info.Size()
 		if path.Base(clean) == "SKILL.md" {
 			dir := path.Dir(clean)
 			if dir == "." {
@@ -252,14 +274,59 @@ func Load(fsys fs.FS, opts *Options) (*Registry, error) {
 		return nil, fmt.Errorf("walking skills filesystem: %w", err)
 	}
 
+	sort.Strings(allPaths)
 	sort.Strings(skillDirs)
 
 	reg := &Registry{
 		opts:   cfg,
 		byURI:  make(map[string]Skill, len(skillDirs)),
 		byName: make(map[string]string, len(skillDirs)),
-		files:  make(map[string]storedFile, len(allFiles)),
+		files:  make(map[string]storedFile, len(allPaths)),
 		dirs:   make(map[string][]mcp.Resource),
+	}
+
+	// Cache raw bytes, UTF-8 validity/text, and SHA-256 digest per file path
+	// so nested skills never re-read or re-hash shared files.
+	readCache := make(map[string]cachedFile)
+	loadFile := func(fp string, maxBytes int64) (cachedFile, error) {
+		if cf, ok := readCache[fp]; ok {
+			return cf, nil
+		}
+		f, err := subFS.Open(fp)
+		if err != nil {
+			return cachedFile{}, fmt.Errorf("opening skill file %q: %w", fp, err)
+		}
+		defer f.Close()
+
+		info, err := f.Stat()
+		if err != nil {
+			return cachedFile{}, fmt.Errorf("stat skill file %q: %w", fp, err)
+		}
+		if !info.Mode().IsRegular() {
+			return cachedFile{}, fmt.Errorf("skill path %q is not a regular file", fp)
+		}
+		data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+		if err != nil {
+			return cachedFile{}, fmt.Errorf("reading skill file %q: %w", fp, err)
+		}
+		if int64(len(data)) > maxBytes {
+			return cachedFile{}, fmt.Errorf("skill file %q exceeds remaining SEP-2640 size limit (%d bytes)", fp, maxBytes)
+		}
+
+		sum := sha256.Sum256(data)
+		isUTF8 := utf8.Valid(data)
+		text := ""
+		if isUTF8 {
+			text = string(data)
+		}
+		cf := cachedFile{
+			data:   data,
+			text:   text,
+			isUTF8: isUTF8,
+			digest: "sha256:" + hex.EncodeToString(sum[:]),
+		}
+		readCache[fp] = cf
+		return cf, nil
 	}
 
 	dirChildren := make(map[string]map[string]mcp.Resource)
@@ -273,9 +340,37 @@ func Load(fsys fs.FS, opts *Options) (*Registry, error) {
 	}
 
 	for _, relDir := range skillDirs {
+		// 2. Locate all member paths in O(log N + K) using the sorted path index
+		//    and enforce SEP-2640 count and byte limits before reading any file.
+		prefix := relDir + "/"
+		start := sort.SearchStrings(allPaths, prefix)
+		end := start
+		for end < len(allPaths) && strings.HasPrefix(allPaths[end], prefix) {
+			end++
+		}
+		memberPaths := allPaths[start:end]
+
+		if len(memberPaths) > MaxResourcesPerSkill {
+			return nil, fmt.Errorf("skill %q has %d resources, exceeding SEP-2640 limit of %d",
+				relDir, len(memberPaths), MaxResourcesPerSkill)
+		}
+
+		var declaredTotal int64
+		for _, fp := range memberPaths {
+			sz := fileSizes[fp]
+			if sz < 0 || declaredTotal > MaxSkillTotalBytes-sz {
+				return nil, fmt.Errorf("skill %q total size exceeds SEP-2640 limit of %d bytes",
+					relDir, MaxSkillTotalBytes)
+			}
+			declaredTotal += sz
+		}
+
 		skillMDPath := path.Join(relDir, "SKILL.md")
-		rawMD := allFiles[skillMDPath]
-		fm, err := parseFrontmatter(rawMD)
+		mdFile, err := loadFile(skillMDPath, MaxSkillTotalBytes)
+		if err != nil {
+			return nil, fmt.Errorf("skill %q: %w", relDir, err)
+		}
+		fm, err := parseFrontmatter(mdFile.data)
 		if err != nil {
 			return nil, fmt.Errorf("skill %q: %w", relDir, err)
 		}
@@ -291,43 +386,29 @@ func Load(fsys fs.FS, opts *Options) (*Registry, error) {
 			skillPath = path.Join(cfg.Prefix, relDir)
 		}
 
-		// Collect SKILL.md and every supporting file under relDir (including nested skills).
-		prefix := relDir + "/"
-		var memberPaths []string
-		for fp := range allFiles {
-			if strings.HasPrefix(fp, prefix) {
-				memberPaths = append(memberPaths, fp)
-			}
-		}
-		sort.Strings(memberPaths)
-
-		if len(memberPaths) > MaxResourcesPerSkill {
-			return nil, fmt.Errorf("skill %q has %d resources, exceeding SEP-2640 limit of %d",
-				skillName, len(memberPaths), MaxResourcesPerSkill)
-		}
-
 		var totalBytes int64
 		resources := make([]SkillResource, 0, len(memberPaths))
 		for _, fp := range memberPaths {
 			relToSkill := strings.TrimPrefix(fp, prefix)
 			uri := SchemePrefix + skillPath + "/" + relToSkill
-			data := allFiles[fp]
-			totalBytes += int64(len(data))
+			remaining := MaxSkillTotalBytes - totalBytes
+			cf, err := loadFile(fp, remaining)
+			if err != nil {
+				return nil, fmt.Errorf("skill %q: %w", skillName, err)
+			}
+			totalBytes += int64(len(cf.data))
 			if totalBytes > MaxSkillTotalBytes {
 				return nil, fmt.Errorf("skill %q total size exceeds SEP-2640 limit of %d bytes",
 					skillName, MaxSkillTotalBytes)
 			}
 
-			sum := sha256.Sum256(data)
-			digest := "sha256:" + hex.EncodeToString(sum[:])
-
 			resources = append(resources, SkillResource{
 				URI:    uri,
-				Digest: digest,
-				Size:   int64(len(data)),
+				Digest: cf.digest,
+				Size:   int64(len(cf.data)),
 			})
 
-			mimeType := detectMIMEType(relToSkill, data)
+			mimeType := detectMIMEType(relToSkill, cf.isUTF8)
 			resName := relToSkill
 			resDesc := ""
 			if relToSkill == "SKILL.md" {
@@ -342,8 +423,10 @@ func Load(fsys fs.FS, opts *Options) (*Registry, error) {
 					name:        resName,
 					description: resDesc,
 					mimeType:    mimeType,
-					data:        data,
-					digest:      digest,
+					data:        cf.data,
+					text:        cf.text,
+					isUTF8:      cf.isUTF8,
+					digest:      cf.digest,
 				}
 				reg.fileOrder = append(reg.fileOrder, uri)
 			}
@@ -359,7 +442,7 @@ func Load(fsys fs.FS, opts *Options) (*Registry, error) {
 				Name:        path.Base(relToSkill),
 				Description: resDesc,
 				MIMEType:    mimeType,
-				Size:        int64(len(data)),
+				Size:        int64(len(cf.data)),
 			})
 
 			// Link each subdirectory up to the skill root directory.
@@ -531,8 +614,8 @@ func (r *Registry) Attach(server *mcp.Server) error {
 				MIMEType: file.mimeType,
 				Blob:     file.data,
 			}
-			if utf8.Valid(file.data) {
-				contents.Text = string(file.data)
+			if file.isUTF8 {
+				contents.Text = file.text
 				contents.Blob = nil
 			}
 			return &mcp.ReadResourceResult{
@@ -592,7 +675,7 @@ func parseCursor(cursor string, total int) (int, error) {
 	return n, nil
 }
 
-func detectMIMEType(relPath string, data []byte) string {
+func detectMIMEType(relPath string, isUTF8 bool) string {
 	switch strings.ToLower(path.Ext(relPath)) {
 	case ".md", ".markdown":
 		return "text/markdown"
@@ -612,7 +695,7 @@ func detectMIMEType(relPath string, data []byte) string {
 	if mt := mime.TypeByExtension(path.Ext(relPath)); mt != "" {
 		return mt
 	}
-	if utf8.Valid(data) {
+	if isUTF8 {
 		return "text/plain"
 	}
 	return "application/octet-stream"
