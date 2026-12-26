@@ -353,3 +353,66 @@ func TestRegister_EndToEndSEP2640MethodsAndResourceRead(t *testing.T) {
 		t.Errorf("ReadResource(render.sh) contents = %+v, want script text", readRes.Contents)
 	}
 }
+
+func TestLoad_SingleCopyUTF8AndBinaryStorage(t *testing.T) {
+	binaryBytes := []byte{0xff, 0xfe, 0x00, 0x80, 0x99}
+	fsys := fstest.MapFS{
+		"skills/mixed/SKILL.md": {
+			Data: []byte("---\nname: mixed\ndescription: UTF-8 and binary storage test.\n---\n# Mixed\n"),
+		},
+		"skills/mixed/assets/icon.bin": {
+			Data: binaryBytes,
+		},
+	}
+
+	reg, err := Load(fsys, &Options{Root: "skills"})
+	if err != nil {
+		t.Fatalf("Load(mixedFS) err = %v, want nil", err)
+	}
+
+	mdStored := reg.files["skill://mixed/SKILL.md"]
+	if !mdStored.isUTF8 || mdStored.text == "" || mdStored.blob != nil {
+		t.Errorf("storedFile(SKILL.md) = {isUTF8:%v, textLen:%d, blobLen:%d}, want UTF-8 text only (blob nil)",
+			mdStored.isUTF8, len(mdStored.text), len(mdStored.blob))
+	}
+
+	binStored := reg.files["skill://mixed/assets/icon.bin"]
+	if binStored.isUTF8 || binStored.text != "" || !bytes.Equal(binStored.blob, binaryBytes) {
+		t.Errorf("storedFile(icon.bin) = {isUTF8:%v, textLen:%d, blob:%x}, want binary blob %x only",
+			binStored.isUTF8, len(binStored.text), binStored.blob, binaryBytes)
+	}
+
+	gotBin, gotMIME, ok := reg.FileContent("skill://mixed/assets/icon.bin")
+	if !ok || !bytes.Equal(gotBin, binaryBytes) || gotMIME == "" {
+		t.Fatalf("FileContent(icon.bin) = (%x, %q, %v), want (%x, non-empty, true)", gotBin, gotMIME, ok, binaryBytes)
+	}
+	// Mutating the returned slice must not corrupt the immutable Registry.
+	gotBin[0] ^= 0xff
+	gotBinAgain, _, _ := reg.FileContent("skill://mixed/assets/icon.bin")
+	if !bytes.Equal(gotBinAgain, binaryBytes) {
+		t.Errorf("FileContent(icon.bin) after caller mutation = %x, want immutable %x", gotBinAgain, binaryBytes)
+	}
+}
+
+func BenchmarkLoad_LargeUTF8Catalog(b *testing.B) {
+	payload := strings.Repeat("Quenya and Sindarin reference line for benchmark allocation measurement.\n", 2048) // ~146 KiB
+	fsys := fstest.MapFS{
+		"skills/large/SKILL.md": {
+			Data: []byte("---\nname: large\ndescription: Large UTF-8 catalog benchmark.\n---\n" + payload),
+		},
+		"skills/large/references/corpus.md": {
+			Data: []byte(payload),
+		},
+	}
+
+	b.ReportAllocs()
+	for range b.N {
+		reg, err := Load(fsys, &Options{Root: "skills", DirectoryRead: true})
+		if err != nil {
+			b.Fatalf("Load(largeFS) err = %v", err)
+		}
+		if len(reg.Skills()) != 1 {
+			b.Fatalf("Registry.Skills() len = %d, want 1", len(reg.Skills()))
+		}
+	}
+}

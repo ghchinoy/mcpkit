@@ -19,6 +19,7 @@ import (
 	"io/fs"
 	"mime"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -171,15 +172,17 @@ type storedFile struct {
 	name        string
 	description string
 	mimeType    string
-	data        []byte
-	text        string
+	size        int64
+	blob        []byte // populated only when !isUTF8
+	text        string // populated only when isUTF8
 	isUTF8      bool
 	digest      string
 }
 
 type cachedFile struct {
-	data   []byte
-	text   string
+	size   int64
+	blob   []byte // populated only when !isUTF8
+	text   string // populated only when isUTF8
 	isUTF8 bool
 	digest string
 }
@@ -285,9 +288,11 @@ func Load(fsys fs.FS, opts *Options) (*Registry, error) {
 		dirs:   make(map[string][]mcp.Resource),
 	}
 
-	// Cache raw bytes, UTF-8 validity/text, and SHA-256 digest per file path
-	// so nested skills never re-read or re-hash shared files.
+	// Cache single-copy content, UTF-8 validity, size, and SHA-256 digest per
+	// file path so nested skills never re-read or re-hash shared files.
 	readCache := make(map[string]cachedFile)
+	copyBuf := make([]byte, 32*1024)
+	hasher := sha256.New()
 	loadFile := func(fp string, maxBytes int64) (cachedFile, error) {
 		if cf, ok := readCache[fp]; ok {
 			return cf, nil
@@ -305,25 +310,35 @@ func Load(fsys fs.FS, opts *Options) (*Registry, error) {
 		if !info.Mode().IsRegular() {
 			return cachedFile{}, fmt.Errorf("skill path %q is not a regular file", fp)
 		}
-		data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+
+		var buf strings.Builder
+		if hint := info.Size(); hint > 0 {
+			buf.Grow(int(min(hint, maxBytes)))
+		}
+		hasher.Reset()
+		n, err := io.CopyBuffer(&buf, io.TeeReader(io.LimitReader(f, maxBytes+1), hasher), copyBuf)
 		if err != nil {
 			return cachedFile{}, fmt.Errorf("reading skill file %q: %w", fp, err)
 		}
-		if int64(len(data)) > maxBytes {
+		if n > maxBytes {
 			return cachedFile{}, fmt.Errorf("skill file %q exceeds remaining SEP-2640 size limit (%d bytes)", fp, maxBytes)
 		}
 
-		sum := sha256.Sum256(data)
-		isUTF8 := utf8.Valid(data)
-		text := ""
-		if isUTF8 {
-			text = string(data)
-		}
+		var sum [sha256.Size]byte
+		hasher.Sum(sum[:0])
+
+		raw := buf.String()
+		isUTF8 := utf8.ValidString(raw)
 		cf := cachedFile{
-			data:   data,
-			text:   text,
+			size:   n,
 			isUTF8: isUTF8,
 			digest: "sha256:" + hex.EncodeToString(sum[:]),
+		}
+		if isUTF8 {
+			cf.text = raw
+		}
+		if !isUTF8 {
+			cf.blob = []byte(raw)
 		}
 		readCache[fp] = cf
 		return cf, nil
@@ -370,7 +385,11 @@ func Load(fsys fs.FS, opts *Options) (*Registry, error) {
 		if err != nil {
 			return nil, fmt.Errorf("skill %q: %w", relDir, err)
 		}
-		fm, err := parseFrontmatter(mdFile.data)
+		mdText := mdFile.text
+		if !mdFile.isUTF8 {
+			mdText = string(mdFile.blob)
+		}
+		fm, err := parseFrontmatter(mdText)
 		if err != nil {
 			return nil, fmt.Errorf("skill %q: %w", relDir, err)
 		}
@@ -396,7 +415,7 @@ func Load(fsys fs.FS, opts *Options) (*Registry, error) {
 			if err != nil {
 				return nil, fmt.Errorf("skill %q: %w", skillName, err)
 			}
-			totalBytes += int64(len(cf.data))
+			totalBytes += cf.size
 			if totalBytes > MaxSkillTotalBytes {
 				return nil, fmt.Errorf("skill %q total size exceeds SEP-2640 limit of %d bytes",
 					skillName, MaxSkillTotalBytes)
@@ -405,7 +424,7 @@ func Load(fsys fs.FS, opts *Options) (*Registry, error) {
 			resources = append(resources, SkillResource{
 				URI:    uri,
 				Digest: cf.digest,
-				Size:   int64(len(cf.data)),
+				Size:   cf.size,
 			})
 
 			mimeType := detectMIMEType(relToSkill, cf.isUTF8)
@@ -423,7 +442,8 @@ func Load(fsys fs.FS, opts *Options) (*Registry, error) {
 					name:        resName,
 					description: resDesc,
 					mimeType:    mimeType,
-					data:        cf.data,
+					size:        cf.size,
+					blob:        cf.blob,
 					text:        cf.text,
 					isUTF8:      cf.isUTF8,
 					digest:      cf.digest,
@@ -442,7 +462,7 @@ func Load(fsys fs.FS, opts *Options) (*Registry, error) {
 				Name:        path.Base(relToSkill),
 				Description: resDesc,
 				MIMEType:    mimeType,
-				Size:        int64(len(cf.data)),
+				Size:        cf.size,
 			})
 
 			// Link each subdirectory up to the skill root directory.
@@ -607,12 +627,12 @@ func (r *Registry) Attach(server *mcp.Server) error {
 			Name:        file.name,
 			Description: file.description,
 			MIMEType:    file.mimeType,
-			Size:        int64(len(file.data)),
+			Size:        file.size,
 		}, func(_ context.Context, _ *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 			contents := &mcp.ResourceContents{
 				URI:      file.uri,
 				MIMEType: file.mimeType,
-				Blob:     file.data,
+				Blob:     file.blob,
 			}
 			if file.isUTF8 {
 				contents.Text = file.text
@@ -640,9 +660,9 @@ func (r *Registry) SkillByURI(uri string) (Skill, bool) {
 	return s, ok
 }
 
-// SkillContent returns the raw SKILL.md bytes for the first loaded skill
-// matching frontmatter name. Useful when a server reuses embedded skills for
-// both MCP SEP-2640 and local prompt/A2A instructions.
+// SkillContent returns a copy of the raw SKILL.md bytes for the first loaded
+// skill matching frontmatter name. Useful when a server reuses embedded skills
+// for both MCP SEP-2640 and local prompt/A2A instructions.
 func (r *Registry) SkillContent(name string) ([]byte, bool) {
 	uri, ok := r.byName[name]
 	if !ok {
@@ -652,16 +672,23 @@ func (r *Registry) SkillContent(name string) ([]byte, bool) {
 	if !ok {
 		return nil, false
 	}
-	return f.data, true
+	if f.isUTF8 {
+		return []byte(f.text), true
+	}
+	return slices.Clone(f.blob), true
 }
 
-// FileContent returns raw bytes and MIME type for any registered skill:// URI.
+// FileContent returns a copy of the raw bytes and MIME type for any registered
+// skill:// URI.
 func (r *Registry) FileContent(uri string) ([]byte, string, bool) {
 	f, ok := r.files[uri]
 	if !ok {
 		return nil, "", false
 	}
-	return f.data, f.mimeType, true
+	if f.isUTF8 {
+		return []byte(f.text), f.mimeType, true
+	}
+	return slices.Clone(f.blob), f.mimeType, true
 }
 
 func parseCursor(cursor string, total int) (int, error) {

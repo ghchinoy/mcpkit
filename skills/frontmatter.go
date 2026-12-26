@@ -1,7 +1,6 @@
 package skills
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"strings"
@@ -12,23 +11,23 @@ import (
 
 // parseFrontmatter extracts the leading YAML frontmatter block from a SKILL.md
 // document and renders it verbatim as a JSON-compatible map[string]any.
-func parseFrontmatter(raw []byte) (map[string]any, error) {
+func parseFrontmatter(raw string) (map[string]any, error) {
 	// Normalize CRLF to LF for delimiter scanning without altering the raw
 	// file bytes hashed for the SEP-2640 SHA-256 digest.
-	content := bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n"))
-	content = bytes.TrimPrefix(content, []byte("\xef\xbb\xbf")) // Strip optional UTF-8 BOM
+	content := strings.ReplaceAll(raw, "\r\n", "\n")
+	content = strings.TrimPrefix(content, "\xef\xbb\xbf") // Strip optional UTF-8 BOM
 
-	if !bytes.HasPrefix(content, []byte("---\n")) {
+	if !strings.HasPrefix(content, "---\n") {
 		return nil, errors.New("SKILL.md must begin with YAML frontmatter delimited by ---")
 	}
 	rest := content[len("---\n"):]
 
-	idx := bytes.Index(rest, []byte("\n---\n"))
+	idx := strings.Index(rest, "\n---\n")
 	endLen := 0
 	if idx >= 0 {
 		endLen = idx
 	}
-	if idx < 0 && bytes.HasSuffix(rest, []byte("\n---")) {
+	if idx < 0 && strings.HasSuffix(rest, "\n---") {
 		endLen = len(rest) - len("\n---")
 		idx = endLen
 	}
@@ -36,9 +35,8 @@ func parseFrontmatter(raw []byte) (map[string]any, error) {
 		return nil, errors.New("SKILL.md YAML frontmatter is missing closing --- delimiter")
 	}
 
-	fmBytes := rest[:endLen]
 	var decoded any
-	if err := yaml.Unmarshal(fmBytes, &decoded); err != nil {
+	if err := yaml.Unmarshal([]byte(rest[:endLen]), &decoded); err != nil {
 		return nil, fmt.Errorf("parsing SKILL.md YAML frontmatter: %w", err)
 	}
 
