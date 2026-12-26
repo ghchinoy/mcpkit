@@ -42,7 +42,9 @@ func main() {
 	logger := telemetry.NewLogger()
 	slog.SetDefault(logger)
 
-	mcpServer := mcp.NewServer(&mcp.Implementation{Name: "my-mcp", Version: "1.0.0"}, nil)
+	mcpServer := mcp.NewServer(&mcp.Implementation{Name: "my-mcp", Version: "1.0.0"}, &mcp.ServerOptions{
+		Logger: telemetry.StatelessServerLogger(logger),
+	})
 	mcpServer.AddReceivingMiddleware(telemetry.MCPTelemetryMiddleware(logger))
 
 	mcp.AddTool(mcpServer, &mcp.Tool{Name: "ping", Description: "Health tool"},
@@ -72,9 +74,21 @@ func main() {
 }
 ```
 
-## Design Boundaries
+## Relationship to `modelcontextprotocol/go-sdk` & Design Boundaries
 
-`mcpkit` contains stateless protocol, network security, and observability plumbing. Stateful OAuth Authorization Server storage (in-memory maps, Firestore, PostgreSQL, Firebase Auth), domain tools, prompts, resources, A2A executors, and CLI entrypoints remain in each server's `package main`.
+`mcpkit` complements [`modelcontextprotocol/go-sdk`](https://github.com/modelcontextprotocol/go-sdk) rather than competing with it. Per the official SDK's [`design.md`](https://github.com/modelcontextprotocol/go-sdk/blob/main/design/design.md), `go-sdk` stays minimal, spec-complete, and extensible (modeled after `net/http`). `mcpkit` supplies the stateless operational layer that production serverless deployments repeatedly wire on top of `go-sdk`:
+
+| Layer | Owns | Intentionally Leaves Out |
+| :--- | :--- | :--- |
+| **`modelcontextprotocol/go-sdk`** | Spec wire types, transports, JSON-RPC lifecycle, conformance, `auth` / `oauthex` resource-server primitives, `extensions/*` protocol types, middleware and hook seams | Cloud-specific logging, reverse-proxy topologies (`TRUSTED_PROXY_HOPS`, GFE buffering), rate limiting, YAML dependencies, opinionated `fs.FS` loaders |
+| **`github.com/ghchinoy/mcpkit`** | Dual-transport `Multiplexer` and `WriteTimeout: 0`, IANA SSRF dialer and IPv6 `/64` O(1) LRU rate limiter, Cloud Logging + `client_name` / `duration_us` telemetry, `RequireScope` and CIMD / RFC 8252 helpers, symlink-safe `fs.FS` skill loading | Domain tools, stateful OAuth AS persistence (Firestore, Redis, Postgres), CLI frameworks, cloud SDKs, OTel exporters |
+| **Your Server (`package main`, e.g. `mcp-server-go-template`)** | Domain tools, prompts, resources, embedded `SKILL.md` files, stateful OAuth AS storage and consent UI, A2A executors, CLI, Dockerfile, CI, dashboards | Re-implemented transport, SSRF, rate-limiting, or telemetry plumbing |
+
+### Guiding Principles
+
+1. **Delegate upstream as `go-sdk` matures:** Whenever `modelcontextprotocol/go-sdk` ships a first-party spec primitive (such as `extensions/skills` wire types or `ServerRequest.ProtocolVersion()`), `mcpkit` delegates to the SDK and retires redundant local code rather than diverging.
+2. **Contribute seams and fixes upstream:** Protocol lifecycle bugs, security guardrails in existing SDK packages, and missing extensibility hooks belong in `modelcontextprotocol/go-sdk` issues and PRs so the entire Go MCP ecosystem benefits.
+3. **Keep `mcpkit` focused on stateless operational plumbing:** Stateful OAuth Authorization Server storage, domain tools, prompts, resources, A2A executors, and CLI entrypoints remain in each server's `package main`.
 
 ## Verification
 
