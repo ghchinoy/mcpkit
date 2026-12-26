@@ -18,3 +18,12 @@
    - `go vet ./...`
    - `go test -race -v ./...`
    - `govulncheck ./...`
+
+## Stitch Loop Triage Policy
+
+`mcpkit` is monitored in Stitch Loop's `MCP Kit` workspace. Verify every active insight against live `main` before acting. Fix confirmed security and hot-path issues locally in cohesive patch releases (preserving the minimal dependency ceiling and 0 readability issues), then dismiss resolved insights in Stitch Loop. Only delegate isolated, non-conflicting hygiene items to Stitch Loop PRs at the maintainer's discretion.
+
+## Upstream Community Stewardship (`modelcontextprotocol/go-sdk`)
+
+1. **Retire Duplication as `go-sdk` Matures:** Monitor `modelcontextprotocol/go-sdk` releases and `main` commits so `mcpkit` delegates wire types and protocol validation to first-party SDK packages (such as `extensions/skills` in `v1.10.0`) while keeping value-add ergonomics (SSRF dialer, rate limiting, Cloud Logging telemetry, `fs.FS` skill loading) thin.
+2. **Human-Reviewed, Issue-First Contributions:** When production deployments uncover an upstream `go-sdk` bug or missing safeguard, verify it on both the latest release and `main`, check `CONTRIBUTING.md`, and draft a concise, production-grounded issue (with a one-line AI disclosure) for human review and submission. Never file upstream issues or PRs autonomously; wait for maintainer assignment or `help wanted` before opening a single-commit Go-style fork PR.
