@@ -222,5 +222,19 @@ func TestMCPTelemetryMiddleware_EmitsCanonicalEvent(t *testing.T) {
 		t.Errorf("MCPTelemetryMiddleware(IsError) log = %s, want WARNING severity", buf.String())
 	}
 
+	// 4. Typed-nil params (omitted JSON-RPC "params") must not panic.
+	buf.Reset()
+	typedNilReq := &mcp.ServerRequest[*mcp.ListToolsParams]{Params: nil}
+	if _, err := handler(ctx, "tools/list", typedNilReq); err != nil {
+		t.Fatalf("MCPTelemetryMiddleware(typed-nil ListToolsParams) returned error: %v", err)
+	}
+	var nilRec map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &nilRec); err != nil {
+		t.Fatalf("MCPTelemetryMiddleware(typed-nil) log unmarshal failed: %v", err)
+	}
+	if nilRec["method"] != "tools/list" || nilRec["client_name"] != "curl" || nilRec["ok"] != true {
+		t.Errorf("MCPTelemetryMiddleware(typed-nil) record = %v, want method=tools/list client_name=curl ok=true", nilRec)
+	}
+
 	_ = sdkauth.TokenInfoFromContext(ctx)
 }

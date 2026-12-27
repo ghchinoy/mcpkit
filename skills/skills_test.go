@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/ghchinoy/mcpkit/telemetry"
 	"github.com/ghchinoy/mcpkit/transport"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -351,6 +353,73 @@ func TestRegister_EndToEndSEP2640MethodsAndResourceRead(t *testing.T) {
 	}
 	if len(readRes.Contents) != 1 || !strings.Contains(readRes.Contents[0].Text, "echo render") {
 		t.Errorf("ReadResource(render.sh) contents = %+v, want script text", readRes.Contents)
+	}
+}
+
+func TestRegister_OmittedParamsWithTelemetryMiddlewareDoesNotPanic(t *testing.T) {
+	// Verify nil-safe GetMeta directly on all SEP-2640 param pointer types.
+	var nilList *ListSkillsParams
+	var nilGet *GetSkillParams
+	var nilDir *ReadResourceDirectoryParams
+	if nilList.GetMeta() != nil || nilGet.GetMeta() != nil || nilDir.GetMeta() != nil {
+		t.Fatal("SEP-2640 param GetMeta(nil) returned non-nil map, want nil")
+	}
+
+	var logBuf bytes.Buffer
+	logger := telemetry.NewCloudLoggingLogger(&logBuf, slog.LevelInfo)
+
+	opts := &Options{Root: "skills", DirectoryRead: true}
+	caps := &mcp.ServerCapabilities{}
+	ApplyCapabilities(caps, opts)
+
+	srv := mcp.NewServer(&mcp.Implementation{Name: "skills-omit-params", Version: "1.0.0"}, &mcp.ServerOptions{
+		Capabilities: caps,
+	})
+	if _, err := Register(srv, sampleSkillsFS(), opts); err != nil {
+		t.Fatalf("Register(sampleSkillsFS) err = %v, want nil", err)
+	}
+	srv.AddReceivingMiddleware(telemetry.MCPTelemetryMiddleware(logger))
+
+	ts := httptest.NewServer(transport.NewMultiplexer(func(*http.Request) *mcp.Server { return srv }, &transport.MultiplexerOptions{
+		Logger: logger,
+	}))
+	defer ts.Close()
+
+	// Send valid JSON-RPC 2.0 requests that omit the optional "params" field.
+	for _, tc := range []struct {
+		id     int
+		method string
+	}{
+		{id: 1, method: "skills/list"},
+		{id: 2, method: "tools/list"},
+	} {
+		raw := `{"jsonrpc":"2.0","id":1,"method":"` + tc.method + `"}`
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL, strings.NewReader(raw))
+		if err != nil {
+			t.Fatalf("http.NewRequest(%q) failed: %v", tc.method, err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("User-Agent", "curl/8.7.1")
+
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST %q without params failed: %v", tc.method, err)
+		}
+		var body bytes.Buffer
+		_, _ = body.ReadFrom(resp.Body)
+		resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST %q without params status = %d, want 200 (body: %s)", tc.method, resp.StatusCode, body.String())
+		}
+		if !strings.Contains(body.String(), `"result"`) {
+			t.Errorf("POST %q without params body = %s, want JSON-RPC result", tc.method, body.String())
+		}
+	}
+
+	if !strings.Contains(logBuf.String(), `"method":"skills/list"`) {
+		t.Errorf("MCPTelemetryMiddleware logs missing skills/list event:\n%s", logBuf.String())
 	}
 }
 

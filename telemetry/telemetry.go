@@ -397,7 +397,8 @@ func extractClientInfo(req mcp.Request) (string, string) {
 	if req == nil {
 		return "", ""
 	}
-	if params := req.GetParams(); params != nil {
+	if mcp.HasParams(req) {
+		params := req.GetParams()
 		// 1. MCP 2026-07-28 per-request _meta["io.modelcontextprotocol/clientInfo"].
 		if meta := params.GetMeta(); meta != nil {
 			if name, ver := parseClientInfoValue(meta[clientInfoMetaKey]); name != "" {
@@ -477,7 +478,7 @@ func MCPTelemetryMiddleware(fallbackLogger *slog.Logger) mcp.Middleware {
 				attrs = append(attrs, "client_version", clientVersion)
 			}
 
-			if req != nil {
+			if req != nil && mcp.HasParams(req) {
 				switch p := req.GetParams().(type) {
 				case *mcp.CallToolParamsRaw:
 					if p != nil && p.Name != "" {

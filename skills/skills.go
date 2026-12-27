@@ -127,6 +127,15 @@ type ListSkillsParams struct {
 	Cursor string `json:"cursor,omitempty"`
 }
 
+// GetMeta returns metadata from p, or nil when p is nil (for example, when a
+// JSON-RPC request omits the optional "params" field).
+func (p *ListSkillsParams) GetMeta() map[string]any {
+	if p == nil {
+		return nil
+	}
+	return p.Meta.GetMeta()
+}
+
 // ListSkillsResult defines the SEP-2640 response envelope for skills/list.
 type ListSkillsResult struct {
 	mcp.ResultBase
@@ -142,6 +151,14 @@ type GetSkillParams struct {
 	URI string `json:"uri"`
 }
 
+// GetMeta returns metadata from p, or nil when p is nil.
+func (p *GetSkillParams) GetMeta() map[string]any {
+	if p == nil {
+		return nil
+	}
+	return p.Meta.GetMeta()
+}
+
 // GetSkillResult defines the SEP-2640 response envelope for skills/get.
 type GetSkillResult struct {
 	mcp.ResultBase
@@ -155,6 +172,14 @@ type ReadResourceDirectoryParams struct {
 	mcp.ParamsBase
 	URI    string `json:"uri"`
 	Cursor string `json:"cursor,omitempty"`
+}
+
+// GetMeta returns metadata from p, or nil when p is nil.
+func (p *ReadResourceDirectoryParams) GetMeta() map[string]any {
+	if p == nil {
+		return nil
+	}
+	return p.Meta.GetMeta()
 }
 
 // ReadResourceDirectoryResult defines the SEP-2640 response envelope for
