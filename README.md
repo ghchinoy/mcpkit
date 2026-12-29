@@ -13,6 +13,7 @@ Reusable, zero-framework Go building blocks for production Model Context Protoco
 | `transport` | Dual-transport `Multiplexer` (`Stateless: true` Streamable HTTP with SEP-2243 `MCP-Protocol-Version` routing plus legacy SSE fallback with `GET`-only `X-Mcp-Force-Sse` and `StreamKeepAlive`), and `NewHTTPServer` (`WriteTimeout: 0`). |
 | `authutil` | Generic per-tool `RequireScope[In, Out]` gating on `go-sdk/auth`, SSRF-safe CIMD metadata resolution (`FetchCIMD`), RFC 8252 loopback redirect validation, RFC 8707 resource matching, and `RequestBaseURLWithProxyHops`. |
 | `skills` | SEP-2640 (`io.modelcontextprotocol/skills`) Agent Skills adapter over any `fs.FS`: verbatim YAML frontmatter rendering, SHA-256 digests and sizes, `skills/list`, `skills/get`, optional `resources/directory/read`, and `skill://` `resources/read` handlers. |
+| `feedback` | Strictly opt-in `send_feedback` MCP tool (`feedback.Attach`) with auto-captured client, protocol, and caller metadata, per-caller token-bucket rate limiting, byte caps, scope/authorizer hooks, and pluggable sinks (`SlogSink`, bounded `JSONLSink`, SSRF-safe `WebhookSink`). |
 
 ## Installation
 
