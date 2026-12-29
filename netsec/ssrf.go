@@ -127,6 +127,11 @@ func SafeHTTPClient(opts ...SafeHTTPClientOption) *http.Client {
 // connections to private, loopback, link-local, CGNAT, NAT64, multicast,
 // unspecified, or IANA special-purpose ranges while preserving Go's RFC 6555
 // Happy Eyeballs dual-stack fallback across public IPs.
+//
+// For hostnames returning mixed DNS records (for example, both a blocked
+// private IP and a reachable public IP), blocked addresses are rejected
+// individually pre-connect while connections to valid public addresses may
+// still succeed via fallback.
 func SafeDialContext(dialTimeout time.Duration) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return newControlledDialer(dialTimeout, IsBlockedAddr).DialContext
 }
