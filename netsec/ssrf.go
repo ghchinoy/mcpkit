@@ -6,17 +6,18 @@ package netsec
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
+	"syscall"
 	"time"
 )
 
 const (
 	defaultClientTimeout = 5 * time.Second
 	defaultDialTimeout   = 3 * time.Second
+	defaultDialKeepAlive = 30 * time.Second
 	defaultMaxRedirects  = 3
 )
 
@@ -121,43 +122,41 @@ func SafeHTTPClient(opts ...SafeHTTPClientOption) *http.Client {
 	}
 }
 
-// SafeDialContext returns a DialContext function that resolves hostnames and
-// refuses connections when any resolved IP is private, loopback, link-local,
-// CGNAT, NAT64, multicast, unspecified, or IANA special-purpose.
+// SafeDialContext returns a DialContext function backed by net.Dialer.Control
+// that validates each dialed IP right before socket connect(), refusing
+// connections to private, loopback, link-local, CGNAT, NAT64, multicast,
+// unspecified, or IANA special-purpose ranges while preserving Go's RFC 6555
+// Happy Eyeballs dual-stack fallback across public IPs.
 func SafeDialContext(dialTimeout time.Duration) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return newControlledDialer(dialTimeout, IsBlockedAddr).DialContext
+}
+
+func newControlledDialer(dialTimeout time.Duration, isBlocked func(netip.Addr) bool) *net.Dialer {
 	if dialTimeout <= 0 {
 		dialTimeout = defaultDialTimeout
 	}
-	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(addr)
-		if err != nil {
-			return nil, err
-		}
-
-		ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
-		if err != nil {
-			return nil, err
-		}
-		if len(ips) == 0 {
-			return nil, fmt.Errorf("no IP addresses resolved for %q", host)
-		}
-
-		for _, ip := range ips {
-			if IsBlockedIP(ip) {
-				return nil, fmt.Errorf("connection to private/loopback IP blocked by SSRF defense: %s", ip)
-			}
-		}
-
-		dialer := net.Dialer{Timeout: dialTimeout}
-		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].String(), port))
-		if err != nil {
-			return nil, err
-		}
-		if conn == nil {
-			return nil, errors.New("dialer returned nil connection")
-		}
-		return conn, nil
+	return &net.Dialer{
+		Timeout:   dialTimeout,
+		KeepAlive: defaultDialKeepAlive,
+		Control: func(_, address string, _ syscall.RawConn) error {
+			return checkDialAddress(address, isBlocked)
+		},
 	}
+}
+
+func checkDialAddress(address string, isBlocked func(netip.Addr) bool) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		host = address
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return fmt.Errorf("invalid IP address %q blocked by SSRF defense: %w", address, err)
+	}
+	if isBlocked(addr) {
+		return fmt.Errorf("connection to private/loopback IP blocked by SSRF defense: %s", addr)
+	}
+	return nil
 }
 
 // IsBlockedIP reports whether ip falls into an internal, non-routable, or IANA
@@ -171,7 +170,17 @@ func IsBlockedIP(ip net.IP) bool {
 	if !ok {
 		return true
 	}
-	addr = addr.Unmap()
+	return IsBlockedAddr(addr)
+}
+
+// IsBlockedAddr reports whether addr (including zoned IPv6 and IPv4-mapped IPv6
+// forms) falls into an internal, non-routable, or IANA special-purpose range
+// that must be blocked by SSRF defenses.
+func IsBlockedAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return true
+	}
+	addr = addr.WithZone("").Unmap()
 	if !addr.IsValid() ||
 		addr.IsLoopback() ||
 		addr.IsPrivate() ||

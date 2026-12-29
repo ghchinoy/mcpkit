@@ -2,13 +2,16 @@ package netsec
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -72,6 +75,141 @@ func TestSafeHTTPClient_BlocksLoopback(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "SSRF") {
 		t.Errorf("SafeHTTPClient.Get(%q) error = %q, want substring %q", srv.URL, err.Error(), "SSRF")
+	}
+
+	// Verify dual-stack "localhost" (typically resolving to both ::1 and 127.0.0.1)
+	// is blocked on every candidate IP by net.Dialer.Control.
+	_, port, err := net.SplitHostPort(srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("net.SplitHostPort(%q) err = %v", srv.Listener.Addr().String(), err)
+	}
+	localhostURL := "http://localhost:" + port
+	resp, err = client.Get(localhostURL)
+	if err == nil {
+		resp.Body.Close()
+		t.Fatalf("SafeHTTPClient.Get(%q) succeeded, want SSRF loopback block", localhostURL)
+	}
+	if !strings.Contains(err.Error(), "SSRF") {
+		t.Errorf("SafeHTTPClient.Get(%q) error = %q, want substring %q", localhostURL, err.Error(), "SSRF")
+	}
+}
+
+func TestIsBlockedAddr_ZonedAndInvalid(t *testing.T) {
+	if !IsBlockedAddr(netip.Addr{}) {
+		t.Error("IsBlockedAddr(zero) = false, want true")
+	}
+
+	tests := []struct {
+		raw  string
+		want bool
+	}{
+		{"fe80::1%en0", true},
+		{"64:ff9b::127.0.0.1%lo0", true},
+		{"64:ff9b:1::1%eth0", true},
+		{"::ffff:169.254.169.254", true},
+		{"2002:7f00:0001::1", true},
+		{"93.184.216.34", false},
+		{"2606:4700:4700::1111", false},
+	}
+	for _, tc := range tests {
+		addr, err := netip.ParseAddr(tc.raw)
+		if err != nil {
+			t.Fatalf("netip.ParseAddr(%q) err = %v", tc.raw, err)
+		}
+		if got := IsBlockedAddr(addr); got != tc.want {
+			t.Errorf("IsBlockedAddr(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestCheckDialAddress_ControlValidation(t *testing.T) {
+	tests := []struct {
+		name    string
+		address string
+		wantErr bool
+	}{
+		{name: "loopback_ipv4", address: "127.0.0.1:443", wantErr: true},
+		{name: "loopback_ipv6", address: "[::1]:443", wantErr: true},
+		{name: "metadata_ip", address: "169.254.169.254:80", wantErr: true},
+		{name: "zoned_nat64", address: "[64:ff9b::10.0.0.1%en0]:443", wantErr: true},
+		{name: "non_ip_host", address: "not-an-ip:443", wantErr: true},
+		{name: "public_ipv4", address: "93.184.216.34:443", wantErr: false},
+		{name: "public_ipv6", address: "[2606:4700:4700::1111]:443", wantErr: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkDialAddress(tc.address, IsBlockedAddr)
+			if (err != nil) != tc.wantErr {
+				t.Errorf("checkDialAddress(%q) err = %v, wantErr %v", tc.address, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestControlledDialer_MultiIPFallbackAcrossBlockedFirstCandidate(t *testing.T) {
+	// Start a real IPv4 listener on 127.0.0.1 so the test stays 100% offline.
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen(tcp4, 127.0.0.1:0) err = %v", err)
+	}
+	defer ln.Close()
+
+	accepted := make(chan struct{}, 1)
+	go func() {
+		conn, acceptErr := ln.Accept()
+		if acceptErr == nil {
+			accepted <- struct{}{}
+			_ = conn.Close()
+		}
+	}()
+
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("net.SplitHostPort(%q) err = %v", ln.Addr().String(), err)
+	}
+
+	// Simulate dual-stack resolution ("localhost" -> [::1, 127.0.0.1]) where the
+	// policy blocks IPv6 ::1 and permits IPv4 127.0.0.1. net.Dialer.Control must
+	// reject ::1 and transparently fall back to 127.0.0.1.
+	var checkedMu sync.Mutex
+	var checked []netip.Addr
+	dialer := newControlledDialer(2*time.Second, func(addr netip.Addr) bool {
+		checkedMu.Lock()
+		checked = append(checked, addr)
+		checkedMu.Unlock()
+		return addr.Is6()
+	})
+
+	conn, err := dialer.DialContext(t.Context(), "tcp", net.JoinHostPort("localhost", port))
+	if err != nil {
+		t.Fatalf("dialer.DialContext(localhost:%s) err = %v, want fallback to IPv4 listener", port, err)
+	}
+	_ = conn.Close()
+
+	select {
+	case <-accepted:
+	case <-time.After(time.Second):
+		t.Fatal("listener did not accept fallback IPv4 connection within 1s")
+	}
+
+	checkedMu.Lock()
+	checkedCount := len(checked)
+	checkedMu.Unlock()
+	if checkedCount == 0 {
+		t.Fatal("Control callback was never invoked")
+	}
+}
+
+func TestSafeDialContext_CanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	dial := SafeDialContext(time.Second)
+	conn, err := dial(ctx, "tcp", "93.184.216.34:443")
+	if err == nil {
+		_ = conn.Close()
+		t.Fatal("SafeDialContext(canceled ctx) succeeded, want context.Canceled error")
 	}
 }
 
