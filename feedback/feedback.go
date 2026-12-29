@@ -18,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/ghchinoy/mcpkit/authutil"
 	"github.com/ghchinoy/mcpkit/netsec"
@@ -562,16 +564,15 @@ func parseClientInfoValue(raw any) (string, string) {
 	return "", ""
 }
 
-func sanitizeInlineField(raw string, maxLen int) string {
+func sanitizeInlineField(raw string, maxBytes int) string {
 	s := strings.TrimSpace(raw)
-	if s == "" {
+	if s == "" || maxBytes <= 0 {
 		return ""
 	}
-	clean := len(s) <= maxLen
-	if clean {
-		for i := range len(s) {
-			c := s[i]
-			if c < 0x20 || c >= 0x7f {
+	if len(s) <= maxBytes && utf8.ValidString(s) {
+		clean := true
+		for _, r := range s {
+			if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
 				clean = false
 				break
 			}
@@ -581,16 +582,20 @@ func sanitizeInlineField(raw string, maxLen int) string {
 		}
 	}
 	var b strings.Builder
-	b.Grow(min(len(s), maxLen))
-	for i := range len(s) {
-		c := s[i]
-		if c < 0x20 || c >= 0x7f {
+	b.Grow(min(len(s), maxBytes))
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		i += size
+		if r == utf8.RuneError && size == 1 {
 			continue
 		}
-		b.WriteByte(c)
-		if b.Len() >= maxLen {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			continue
+		}
+		if b.Len()+size > maxBytes {
 			break
 		}
+		b.WriteRune(r)
 	}
 	return strings.TrimSpace(b.String())
 }

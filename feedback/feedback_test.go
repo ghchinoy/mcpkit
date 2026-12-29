@@ -16,6 +16,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ghchinoy/mcpkit/telemetry"
 	"github.com/ghchinoy/mcpkit/transport"
@@ -312,6 +313,79 @@ func TestExtractClientInfo_MetaAndNilParams(t *testing.T) {
 	gotName, gotVer = extractClientInfo(ctx, reqWithMeta)
 	if gotName != "agy-cli" || gotVer != "2.0.1" {
 		t.Errorf("extractClientInfo(_meta clientInfo) = (%q, %q), want (%q, %q)", gotName, gotVer, "agy-cli", "2.0.1")
+	}
+}
+
+func TestSanitizeInlineField_UTF8AndControls(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    string
+		maxBytes int
+		want     string
+	}{
+		{name: "elvish_diacritics", input: "círdúnad", maxBytes: 64, want: "círdúnad"},
+		{name: "elvish_plural_list", input: "Dúnedain, Dún-edain, Dúnedein", maxBytes: 64, want: "Dúnedain, Dún-edain, Dúnedein"},
+		{name: "quenya_diaeresis", input: "Namárië", maxBytes: 64, want: "Namárië"},
+		{name: "cjk_and_cyrillic", input: "日本語 / Привет", maxBytes: 64, want: "日本語 / Привет"},
+		{name: "strip_c0_del_c1_and_separators", input: "Dún\r\nadan\x00\x7f\u0085\u2028\u2029!", maxBytes: 64, want: "Dúnadan!"},
+		{name: "strip_invalid_utf8_byte", input: "Dún\xffadan", maxBytes: 64, want: "Dúnadan"},
+		{name: "truncate_before_multibyte_rune", input: "círdúnad", maxBytes: 2, want: "c"},
+		{name: "truncate_exact_multibyte_rune", input: "círdúnad", maxBytes: 3, want: "cí"},
+		{name: "zero_max_bytes", input: "Dúnadan", maxBytes: 0, want: ""},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := sanitizeInlineField(tc.input, tc.maxBytes)
+			if got != tc.want {
+				t.Errorf("sanitizeInlineField(%q, %d) = %q, want %q", tc.input, tc.maxBytes, got, tc.want)
+			}
+			if !utf8.ValidString(got) {
+				t.Errorf("sanitizeInlineField(%q, %d) produced invalid UTF-8 %q", tc.input, tc.maxBytes, got)
+			}
+		})
+	}
+}
+
+func TestFeedbackHandler_PreservesUTF8InMessageAndContext(t *testing.T) {
+	sink := &memorySink{}
+	h := newFeedbackHandler(normalizeOptions(&Options{
+		Sink:      sink,
+		RateLimit: RateLimitConfig{Disabled: true},
+	}))
+
+	res, out, err := h.handle(t.Context(), nil, Args{
+		Message:  "Check lemma 'círdúnad' and 'Dúnadan' (Namárië).",
+		Category: "data",
+		Context: map[string]string{
+			"query":    "círdúnad\r\n\x00\x7f",
+			"lemma":    "Dúnadan",
+			"forms":    "Dúnedain, Dún-edain, Dúnedein",
+			"greeting": "Namárië",
+		},
+	})
+	if err != nil || res.IsError || out == nil || !out.Accepted {
+		t.Fatalf("handle(UTF-8 feedback) err=%v isError=%v out=%+v, want accepted", err, res.IsError, out)
+	}
+
+	entries := sink.snapshot()
+	if len(entries) != 1 {
+		t.Fatalf("sink entries len = %d, want 1", len(entries))
+	}
+	got := entries[0]
+	if got.Message != "Check lemma 'círdúnad' and 'Dúnadan' (Namárië)." {
+		t.Errorf("entry.Message = %q, want UTF-8 preserved", got.Message)
+	}
+	wantCtx := map[string]string{
+		"query":    "círdúnad",
+		"lemma":    "Dúnadan",
+		"forms":    "Dúnedain, Dún-edain, Dúnedein",
+		"greeting": "Namárië",
+	}
+	for key, wantVal := range wantCtx {
+		if gotVal := got.Context[key]; gotVal != wantVal {
+			t.Errorf("entry.Context[%q] = %q, want %q", key, gotVal, wantVal)
+		}
 	}
 }
 
