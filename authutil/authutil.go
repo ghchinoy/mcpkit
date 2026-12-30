@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,6 +43,20 @@ func TokenInfoHasScope(info *sdkauth.TokenInfo, requiredScope string) bool {
 	}
 	for _, s := range info.Scopes {
 		if s == requiredScope || s == "*" {
+			return true
+		}
+	}
+	return false
+}
+
+// TokenInfoHasAnyScope reports whether info grants at least one non-empty scope
+// in requiredScopes (or wildcard "*").
+func TokenInfoHasAnyScope(info *sdkauth.TokenInfo, requiredScopes ...string) bool {
+	if info == nil || len(requiredScopes) == 0 {
+		return false
+	}
+	for _, required := range requiredScopes {
+		if TokenInfoHasScope(info, required) {
 			return true
 		}
 	}
@@ -87,6 +102,79 @@ func RequireScopeWithFallback[In, Out any](
 			}, zeroOut, nil
 		}
 		return handler(ctx, req, args)
+	}
+}
+
+// RequireAnyScope wraps a typed MCP tool handler so calls lacking every scope
+// in requiredScopes (OR semantics) in go-sdk auth.TokenInfo return a structured
+// Permission Denied tool error.
+func RequireAnyScope[In, Out any](
+	requiredScopes []string,
+	handler func(context.Context, *mcp.CallToolRequest, In) (*mcp.CallToolResult, Out, error),
+) func(context.Context, *mcp.CallToolRequest, In) (*mcp.CallToolResult, Out, error) {
+	return RequireAnyScopeWithFallback(requiredScopes, nil, handler)
+}
+
+// RequireAnyScopeWithFallback behaves like RequireAnyScope and consults
+// fallback (when non-nil) if go-sdk auth.TokenInfo is absent or does not grant
+// any scope in requiredScopes.
+func RequireAnyScopeWithFallback[In, Out any](
+	requiredScopes []string,
+	fallback func(ctx context.Context, requiredScopes []string) bool,
+	handler func(context.Context, *mcp.CallToolRequest, In) (*mcp.CallToolResult, Out, error),
+) func(context.Context, *mcp.CallToolRequest, In) (*mcp.CallToolResult, Out, error) {
+	scopes := normalizeRequiredScopes(requiredScopes)
+	return func(ctx context.Context, req *mcp.CallToolRequest, args In) (*mcp.CallToolResult, Out, error) {
+		authorized := TokenInfoHasAnyScope(sdkauth.TokenInfoFromContext(ctx), scopes...)
+		if !authorized && fallback != nil {
+			authorized = fallback(ctx, slices.Clone(scopes))
+		}
+		if !authorized {
+			var zeroOut Out
+			return &mcp.CallToolResult{
+				Content: []mcp.Content{
+					&mcp.TextContent{Text: permissionDeniedScopeMessage(scopes)},
+				},
+				IsError: true,
+			}, zeroOut, nil
+		}
+		return handler(ctx, req, args)
+	}
+}
+
+func normalizeRequiredScopes(raw []string) []string {
+	var scopes []string
+	for _, s := range raw {
+		trimmed := strings.TrimSpace(s)
+		if trimmed == "" || slices.Contains(scopes, trimmed) {
+			continue
+		}
+		scopes = append(scopes, trimmed)
+	}
+	return scopes
+}
+
+func permissionDeniedScopeMessage(scopes []string) string {
+	switch len(scopes) {
+	case 0:
+		return "Permission Denied: Caller lacks required OAuth scope. " +
+			"Upgrade permissions at the authorization portal or request this scope from your administrator."
+	case 1:
+		return fmt.Sprintf(
+			"Permission Denied: Caller lacks required OAuth scope %q. "+
+				"Upgrade permissions at the authorization portal or request this scope from your administrator.",
+			scopes[0],
+		)
+	default:
+		quoted := make([]string, len(scopes))
+		for i, s := range scopes {
+			quoted[i] = strconv.Quote(s)
+		}
+		return fmt.Sprintf(
+			"Permission Denied: Caller lacks any required OAuth scope (%s). "+
+				"Upgrade permissions at the authorization portal or request one of these scopes from your administrator.",
+			strings.Join(quoted, ", "),
+		)
 	}
 }
 

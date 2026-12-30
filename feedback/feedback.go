@@ -15,6 +15,8 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -201,9 +203,25 @@ type Options struct {
 	// RateLimit configures the per-caller token bucket (default 5/hour, burst 5).
 	RateLimit RateLimitConfig
 
-	// RequiredScope optionally gates the tool on an OAuth scope checked via
-	// go-sdk auth.TokenInfoFromContext.
+	// RateLimiter optionally supplies a pre-constructed RateLimiter shared
+	// across multiple Attach calls (for example, when a stateless server builds
+	// a fresh *mcp.Server per HTTP request). When non-nil and RateLimit.Disabled
+	// is false, Attach reuses RateLimiter instead of allocating a new limiter.
+	RateLimiter *RateLimiter
+
+	// RequiredScope optionally gates the tool on a single OAuth scope checked
+	// via TokenInfoExtractor (or go-sdk auth.TokenInfoFromContext when nil).
 	RequiredScope string
+
+	// RequiredScopes optionally gates the tool on any one of the listed OAuth
+	// scopes (OR semantics). When both RequiredScope and RequiredScopes are set,
+	// Attach combines them into a single any-of scope list.
+	RequiredScopes []string
+
+	// TokenInfoExtractor optionally resolves go-sdk auth.TokenInfo from ctx for
+	// RequiredScope / RequiredScopes enforcement and default caller identity
+	// extraction. When nil, Attach uses sdkauth.TokenInfoFromContext.
+	TokenInfoExtractor func(ctx context.Context) *sdkauth.TokenInfo
 
 	// Authorizer optionally enforces custom caller authorization before rate
 	// limiting or writing to Sink. Returning a non-nil error rejects the call
@@ -211,7 +229,8 @@ type Options struct {
 	Authorizer func(ctx context.Context) error
 
 	// SubjectExtractor optionally extracts caller subject and client_id from ctx.
-	// When nil, go-sdk auth.TokenInfoFromContext is consulted.
+	// When nil, Attach reads UserID and Extra["client_id"] from
+	// TokenInfoExtractor (or go-sdk auth.TokenInfoFromContext).
 	SubjectExtractor SubjectExtractor
 
 	// Logger is the fallback structured logger used when sink writes fail.
@@ -221,10 +240,56 @@ type Options struct {
 	now func() time.Time
 }
 
+// RateLimiter enforces per-caller token-bucket rate limits for feedback tools.
+// Construct one with NewRateLimiter and pass it via Options.RateLimiter when a
+// stateless server constructs a fresh *mcp.Server per HTTP request so rate
+// limits persist across requests.
+type RateLimiter struct {
+	inner *keyRateLimiter
+}
+
+// NewRateLimiter constructs a shareable, concurrency-safe RateLimiter from cfg.
+// Zero or negative rate fields default to DefaultRateLimitPerHour,
+// DefaultRateLimitBurst, and DefaultMaxRateLimitEntries. When cfg.Disabled is
+// true, Allow always returns true.
+func NewRateLimiter(cfg RateLimitConfig) *RateLimiter {
+	return newRateLimiterWithClock(cfg, nil)
+}
+
+func newRateLimiterWithClock(cfg RateLimitConfig, now func() time.Time) *RateLimiter {
+	if cfg.Disabled {
+		return &RateLimiter{}
+	}
+	norm := normalizeRateLimitConfig(cfg)
+	return &RateLimiter{
+		inner: newKeyRateLimiter(
+			norm.PerHour/3600.0,
+			float64(norm.Burst),
+			norm.MaxEntries,
+			now,
+		),
+	}
+}
+
+// Allow consumes one token for key and reports whether the call is permitted.
+func (l *RateLimiter) Allow(key string) bool {
+	if l == nil || l.inner == nil {
+		return true
+	}
+	return l.inner.allow(key)
+}
+
 func boolPtr(v bool) *bool { return &v }
 
 // Attach registers the opt-in feedback MCP tool on server. It returns
 // ErrNilServer or ErrNilSink when required arguments are absent.
+//
+// In stateless Streamable HTTP deployments, prefer reusing a single *mcp.Server
+// instance across requests. If your server constructs a new *mcp.Server per
+// request (for example, per-tenant wiring in transport.NewMultiplexer's
+// getServer callback), create one long-lived *RateLimiter via NewRateLimiter
+// and pass it in Options.RateLimiter so per-caller rate limits persist across
+// requests.
 func Attach(server *mcp.Server, opts *Options) error {
 	if server == nil {
 		return ErrNilServer
@@ -258,12 +323,81 @@ func Attach(server *mcp.Server, opts *Options) error {
 	}
 
 	toolHandler := h.handle
-	if cfg.RequiredScope != "" {
-		toolHandler = authutil.RequireScope(cfg.RequiredScope, toolHandler)
+	if len(cfg.RequiredScopes) > 0 {
+		switch {
+		case cfg.TokenInfoExtractor != nil:
+			toolHandler = requireAnyScopeWithExtractor(cfg.RequiredScopes, cfg.TokenInfoExtractor, toolHandler)
+		case len(cfg.RequiredScopes) == 1:
+			toolHandler = authutil.RequireScope(cfg.RequiredScopes[0], toolHandler)
+		default:
+			toolHandler = authutil.RequireAnyScope(cfg.RequiredScopes, toolHandler)
+		}
 	}
 
 	mcp.AddTool(server, tool, toolHandler)
 	return nil
+}
+
+func normalizeRateLimitConfig(cfg RateLimitConfig) RateLimitConfig {
+	if cfg.PerHour <= 0 {
+		cfg.PerHour = DefaultRateLimitPerHour
+	}
+	if cfg.Burst <= 0 {
+		cfg.Burst = DefaultRateLimitBurst
+	}
+	if cfg.MaxEntries <= 0 {
+		cfg.MaxEntries = DefaultMaxRateLimitEntries
+	}
+	return cfg
+}
+
+func collectRequiredScopes(single string, many []string) []string {
+	var scopes []string
+	if trimmed := strings.TrimSpace(single); trimmed != "" {
+		scopes = append(scopes, trimmed)
+	}
+	for _, s := range many {
+		trimmed := strings.TrimSpace(s)
+		if trimmed == "" || slices.Contains(scopes, trimmed) {
+			continue
+		}
+		scopes = append(scopes, trimmed)
+	}
+	return scopes
+}
+
+func requireAnyScopeWithExtractor[In, Out any](
+	scopes []string,
+	extractor func(ctx context.Context) *sdkauth.TokenInfo,
+	handler func(context.Context, *mcp.CallToolRequest, In) (*mcp.CallToolResult, Out, error),
+) func(context.Context, *mcp.CallToolRequest, In) (*mcp.CallToolResult, Out, error) {
+	allowed := slices.Clone(scopes)
+	return func(ctx context.Context, req *mcp.CallToolRequest, args In) (*mcp.CallToolResult, Out, error) {
+		if !authutil.TokenInfoHasAnyScope(extractor(ctx), allowed...) {
+			var zeroOut Out
+			return toolErrorResult(formatScopeDeniedMessage(allowed)), zeroOut, nil
+		}
+		return handler(ctx, req, args)
+	}
+}
+
+func formatScopeDeniedMessage(scopes []string) string {
+	if len(scopes) == 1 {
+		return fmt.Sprintf(
+			"Permission Denied: Caller lacks required OAuth scope %q. "+
+				"Upgrade permissions at the authorization portal or request this scope from your administrator.",
+			scopes[0],
+		)
+	}
+	quoted := make([]string, len(scopes))
+	for i, s := range scopes {
+		quoted[i] = strconv.Quote(s)
+	}
+	return fmt.Sprintf(
+		"Permission Denied: Caller lacks any required OAuth scope (%s). "+
+			"Upgrade permissions at the authorization portal or request one of these scopes from your administrator.",
+		strings.Join(quoted, ", "),
+	)
 }
 
 func normalizeOptions(opts *Options) Options {
@@ -290,18 +424,17 @@ func normalizeOptions(opts *Options) Options {
 		cfg.MaxContextTotalBytes = DefaultMaxContextTotalBytes
 	}
 	if !cfg.RateLimit.Disabled {
-		if cfg.RateLimit.PerHour <= 0 {
-			cfg.RateLimit.PerHour = DefaultRateLimitPerHour
-		}
-		if cfg.RateLimit.Burst <= 0 {
-			cfg.RateLimit.Burst = DefaultRateLimitBurst
-		}
-		if cfg.RateLimit.MaxEntries <= 0 {
-			cfg.RateLimit.MaxEntries = DefaultMaxRateLimitEntries
-		}
+		cfg.RateLimit = normalizeRateLimitConfig(cfg.RateLimit)
+	}
+	cfg.RequiredScopes = collectRequiredScopes(cfg.RequiredScope, cfg.RequiredScopes)
+	tokenExtractor := cfg.TokenInfoExtractor
+	if tokenExtractor == nil {
+		tokenExtractor = sdkauth.TokenInfoFromContext
 	}
 	if cfg.SubjectExtractor == nil {
-		cfg.SubjectExtractor = defaultSubjectExtractor
+		cfg.SubjectExtractor = func(ctx context.Context) (string, string) {
+			return subjectFromTokenInfo(tokenExtractor(ctx))
+		}
 	}
 	if cfg.now == nil {
 		cfg.now = time.Now
@@ -309,8 +442,7 @@ func normalizeOptions(opts *Options) Options {
 	return cfg
 }
 
-func defaultSubjectExtractor(ctx context.Context) (string, string) {
-	info := sdkauth.TokenInfoFromContext(ctx)
+func subjectFromTokenInfo(info *sdkauth.TokenInfo) (string, string) {
 	if info == nil {
 		return "", ""
 	}
@@ -323,18 +455,16 @@ func defaultSubjectExtractor(ctx context.Context) (string, string) {
 
 type feedbackHandler struct {
 	cfg     Options
-	limiter *keyRateLimiter
+	limiter *RateLimiter
 }
 
 func newFeedbackHandler(cfg Options) *feedbackHandler {
-	var limiter *keyRateLimiter
+	var limiter *RateLimiter
 	if !cfg.RateLimit.Disabled {
-		limiter = newKeyRateLimiter(
-			cfg.RateLimit.PerHour/3600.0,
-			float64(cfg.RateLimit.Burst),
-			cfg.RateLimit.MaxEntries,
-			cfg.now,
-		)
+		limiter = cfg.RateLimiter
+		if limiter == nil {
+			limiter = newRateLimiterWithClock(cfg.RateLimit, cfg.now)
+		}
 	}
 	return &feedbackHandler{
 		cfg:     cfg,
@@ -358,7 +488,7 @@ func (h *feedbackHandler) handle(ctx context.Context, req *mcp.CallToolRequest, 
 
 	if h.limiter != nil {
 		limitKey := rateLimitCallerKey(sub, clientID, clientName)
-		if !h.limiter.allow(limitKey) {
+		if !h.limiter.Allow(limitKey) {
 			return toolErrorResult("Feedback rate limit exceeded. Please wait before submitting additional feedback."), nil, nil
 		}
 	}

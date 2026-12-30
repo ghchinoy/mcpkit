@@ -91,6 +91,26 @@ func TestNormalizeTraceID(t *testing.T) {
 	}
 }
 
+func TestNormalizeSpanID(t *testing.T) {
+	tests := []struct {
+		raw    string
+		want   string
+		wantOK bool
+	}{
+		{"00F067AA0BA902B7", "00f067aa0ba902b7", true},
+		{"0000000000000001", "0000000000000001", true},
+		{"0000000000000000", "", false},
+		{"short", "", false},
+		{"zzzzzzzzzzzzzzzz", "", false},
+	}
+	for _, tc := range tests {
+		got, ok := NormalizeSpanID(tc.raw)
+		if ok != tc.wantOK || got != tc.want {
+			t.Errorf("NormalizeSpanID(%q) = (%q, %v), want (%q, %v)", tc.raw, got, ok, tc.want, tc.wantOK)
+		}
+	}
+}
+
 func TestRequestLogger_TraceCorrelation(t *testing.T) {
 	var buf bytes.Buffer
 	base := NewCloudLoggingLogger(&buf, slog.LevelInfo)
@@ -113,6 +133,12 @@ func TestRequestLogger_TraceCorrelation(t *testing.T) {
 	if rec["logging.googleapis.com/trace"] != wantTrace {
 		t.Errorf("RequestLogger trace = %v, want %q", rec["logging.googleapis.com/trace"], wantTrace)
 	}
+	if rec["logging.googleapis.com/spanId"] != "000000000000002a" {
+		t.Errorf("RequestLogger spanId = %v, want %q", rec["logging.googleapis.com/spanId"], "000000000000002a")
+	}
+	if rec["logging.googleapis.com/trace_sampled"] != true {
+		t.Errorf("RequestLogger trace_sampled = %v, want true", rec["logging.googleapis.com/trace_sampled"])
+	}
 	if rec["remoteIP"] != "203.0.113.77" {
 		t.Errorf("RequestLogger remoteIP = %v, want %q", rec["remoteIP"], "203.0.113.77")
 	}
@@ -128,10 +154,153 @@ func TestRequestLogger_TraceCorrelation(t *testing.T) {
 	if err := json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &rec2); err != nil {
 		t.Fatalf("NewRequestLoggerFunc JSON unmarshal failed: %v", err)
 	}
-	if rec2["logging.googleapis.com/trace"] != wantTrace || rec2["remoteIP"] != "203.0.113.77" {
-		t.Errorf("NewRequestLoggerFunc record = %v, want trace=%q remoteIP=203.0.113.77", rec2, wantTrace)
+	if rec2["logging.googleapis.com/trace"] != wantTrace ||
+		rec2["logging.googleapis.com/spanId"] != "000000000000002a" ||
+		rec2["logging.googleapis.com/trace_sampled"] != true ||
+		rec2["remoteIP"] != "203.0.113.77" {
+		t.Errorf("NewRequestLoggerFunc record = %v, want trace=%q spanId=000000000000002a trace_sampled=true remoteIP=203.0.113.77", rec2, wantTrace)
 	}
 }
+
+func TestRequestLogger_SpanIDAndTraceparent(t *testing.T) {
+	tests := []struct {
+		name             string
+		cloudTraceHeader string
+		traceparent      string
+		projectID        string
+		wantTraceKey     string
+		wantTraceVal     string
+		wantSpanKey      string
+		wantSpanVal      string
+		wantSampledKey   string
+		wantSampled      *bool
+	}{
+		{
+			name:             "cloud_trace_max_uint64_unsampled",
+			cloudTraceHeader: "0123456789abcdef0123456789abcdef/18446744073709551615;o=0",
+			projectID:        "demo-proj",
+			wantTraceKey:     "logging.googleapis.com/trace",
+			wantTraceVal:     "projects/demo-proj/traces/0123456789abcdef0123456789abcdef",
+			wantSpanKey:      "logging.googleapis.com/spanId",
+			wantSpanVal:      "ffffffffffffffff",
+			wantSampledKey:   "logging.googleapis.com/trace_sampled",
+			wantSampled:      boolPtr(false),
+		},
+		{
+			name:             "cloud_trace_zero_span_omits_spanId",
+			cloudTraceHeader: "0123456789abcdef0123456789abcdef/0;o=1",
+			projectID:        "demo-proj",
+			wantTraceKey:     "logging.googleapis.com/trace",
+			wantTraceVal:     "projects/demo-proj/traces/0123456789abcdef0123456789abcdef",
+			wantSpanKey:      "logging.googleapis.com/spanId",
+			wantSampledKey:   "logging.googleapis.com/trace_sampled",
+			wantSampled:      boolPtr(true),
+		},
+		{
+			name:             "cloud_trace_malformed_span_keeps_trace",
+			cloudTraceHeader: "0123456789abcdef0123456789abcdef/notanumber",
+			projectID:        "demo-proj",
+			wantTraceKey:     "logging.googleapis.com/trace",
+			wantTraceVal:     "projects/demo-proj/traces/0123456789abcdef0123456789abcdef",
+			wantSpanKey:      "logging.googleapis.com/spanId",
+			wantSampledKey:   "logging.googleapis.com/trace_sampled",
+		},
+		{
+			name:           "w3c_traceparent_gcp_sampled",
+			traceparent:    "00-4BF92F3577B34DA6A3CE929D0E0E4736-00F067AA0BA902B7-01",
+			projectID:      "demo-proj",
+			wantTraceKey:   "logging.googleapis.com/trace",
+			wantTraceVal:   "projects/demo-proj/traces/4bf92f3577b34da6a3ce929d0e0e4736",
+			wantSpanKey:    "logging.googleapis.com/spanId",
+			wantSpanVal:    "00f067aa0ba902b7",
+			wantSampledKey: "logging.googleapis.com/trace_sampled",
+			wantSampled:    boolPtr(true),
+		},
+		{
+			name:           "w3c_traceparent_local_dev_unsampled",
+			traceparent:    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00",
+			projectID:      "",
+			wantTraceKey:   "traceId",
+			wantTraceVal:   "4bf92f3577b34da6a3ce929d0e0e4736",
+			wantSpanKey:    "spanId",
+			wantSpanVal:    "00f067aa0ba902b7",
+			wantSampledKey: "traceSampled",
+			wantSampled:    boolPtr(false),
+		},
+		{
+			name:             "cloud_trace_precedence_over_traceparent",
+			cloudTraceHeader: "11111111111111111111111111111111/255;o=1",
+			traceparent:      "00-22222222222222222222222222222222-3333333333333333-00",
+			projectID:        "demo-proj",
+			wantTraceKey:     "logging.googleapis.com/trace",
+			wantTraceVal:     "projects/demo-proj/traces/11111111111111111111111111111111",
+			wantSpanKey:      "logging.googleapis.com/spanId",
+			wantSpanVal:      "00000000000000ff",
+			wantSampledKey:   "logging.googleapis.com/trace_sampled",
+			wantSampled:      boolPtr(true),
+		},
+		{
+			name:           "invalid_traceparent_version_ff_ignored",
+			traceparent:    "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+			projectID:      "demo-proj",
+			wantTraceKey:   "logging.googleapis.com/trace",
+			wantSpanKey:    "logging.googleapis.com/spanId",
+			wantSampledKey: "logging.googleapis.com/trace_sampled",
+		},
+		{
+			name:           "invalid_traceparent_zero_span_ignored",
+			traceparent:    "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+			projectID:      "demo-proj",
+			wantTraceKey:   "logging.googleapis.com/trace",
+			wantSpanKey:    "logging.googleapis.com/spanId",
+			wantSampledKey: "logging.googleapis.com/trace_sampled",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			base := NewCloudLoggingLogger(&buf, slog.LevelInfo)
+			req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+			if tc.cloudTraceHeader != "" {
+				req.Header.Set("X-Cloud-Trace-Context", tc.cloudTraceHeader)
+			}
+			if tc.traceparent != "" {
+				req.Header.Set("traceparent", tc.traceparent)
+			}
+
+			RequestLogger(req, WithBaseLogger(base), WithTraceProjectID(tc.projectID)).Info("handled")
+
+			var rec map[string]any
+			if err := json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &rec); err != nil {
+				t.Fatalf("RequestLogger(%q, %q) JSON unmarshal failed: %v", tc.cloudTraceHeader, tc.traceparent, err)
+			}
+			if tc.wantTraceVal == "" {
+				if _, exists := rec[tc.wantTraceKey]; exists {
+					t.Errorf("RequestLogger(%q, %q) emitted %q=%v, want omitted", tc.cloudTraceHeader, tc.traceparent, tc.wantTraceKey, rec[tc.wantTraceKey])
+				}
+			} else if rec[tc.wantTraceKey] != tc.wantTraceVal {
+				t.Errorf("RequestLogger(%q, %q)[%q] = %v, want %q", tc.cloudTraceHeader, tc.traceparent, tc.wantTraceKey, rec[tc.wantTraceKey], tc.wantTraceVal)
+			}
+			if tc.wantSpanVal == "" {
+				if _, exists := rec[tc.wantSpanKey]; exists {
+					t.Errorf("RequestLogger(%q, %q) emitted %q=%v, want omitted", tc.cloudTraceHeader, tc.traceparent, tc.wantSpanKey, rec[tc.wantSpanKey])
+				}
+			} else if rec[tc.wantSpanKey] != tc.wantSpanVal {
+				t.Errorf("RequestLogger(%q, %q)[%q] = %v, want %q", tc.cloudTraceHeader, tc.traceparent, tc.wantSpanKey, rec[tc.wantSpanKey], tc.wantSpanVal)
+			}
+			if tc.wantSampled == nil {
+				if _, exists := rec[tc.wantSampledKey]; exists {
+					t.Errorf("RequestLogger(%q, %q) emitted %q=%v, want omitted", tc.cloudTraceHeader, tc.traceparent, tc.wantSampledKey, rec[tc.wantSampledKey])
+				}
+			} else if rec[tc.wantSampledKey] != *tc.wantSampled {
+				t.Errorf("RequestLogger(%q, %q)[%q] = %v, want %v", tc.cloudTraceHeader, tc.traceparent, tc.wantSampledKey, rec[tc.wantSampledKey], *tc.wantSampled)
+			}
+		})
+	}
+}
+
+func boolPtr(v bool) *bool { return &v }
 
 func TestMCPTelemetryMiddleware_EmitsCanonicalEvent(t *testing.T) {
 	var buf bytes.Buffer

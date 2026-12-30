@@ -52,6 +52,72 @@ func TestRequireScope(t *testing.T) {
 	}
 }
 
+func TestRequireAnyScope(t *testing.T) {
+	type in struct{}
+	type out struct{ OK bool }
+
+	tests := []struct {
+		name     string
+		info     *sdkauth.TokenInfo
+		required []string
+		want     bool
+	}{
+		{name: "nil_token", info: nil, required: []string{"feedback:write"}, want: false},
+		{name: "empty_required", info: &sdkauth.TokenInfo{Scopes: []string{"*"}}, required: nil, want: false},
+		{name: "blank_required_only", info: &sdkauth.TokenInfo{Scopes: []string{"*"}}, required: []string{""}, want: false},
+		{name: "matches_first", info: &sdkauth.TokenInfo{Scopes: []string{"feedback:write"}}, required: []string{"feedback:write", "mcp:write"}, want: true},
+		{name: "matches_second", info: &sdkauth.TokenInfo{Scopes: []string{"mcp:write"}}, required: []string{"feedback:write", "mcp:write"}, want: true},
+		{name: "matches_wildcard", info: &sdkauth.TokenInfo{Scopes: []string{"*"}}, required: []string{"feedback:write", "mcp:write"}, want: true},
+		{name: "no_match", info: &sdkauth.TokenInfo{Scopes: []string{"tools:read"}}, required: []string{"feedback:write", "mcp:write"}, want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := TokenInfoHasAnyScope(tc.info, tc.required...); got != tc.want {
+				t.Errorf("TokenInfoHasAnyScope(%+v, %v) = %v, want %v", tc.info, tc.required, got, tc.want)
+			}
+		})
+	}
+
+	called := false
+	reqScopes := []string{"feedback:write", "mcp:write"}
+	gated := RequireAnyScope(reqScopes, func(_ context.Context, _ *mcp.CallToolRequest, _ in) (*mcp.CallToolResult, out, error) {
+		called = true
+		return &mcp.CallToolResult{}, out{OK: true}, nil
+	})
+	// Mutating caller slice after wrapping must not affect RequireAnyScope.
+	reqScopes[0] = "mutated"
+
+	res, _, err := gated(t.Context(), nil, in{})
+	if err != nil {
+		t.Fatalf("RequireAnyScope(no token) err = %v, want nil", err)
+	}
+	if !res.IsError || called {
+		t.Fatalf("RequireAnyScope(no token) IsError=%v called=%v, want true/false", res.IsError, called)
+	}
+	errText := res.Content[0].(*mcp.TextContent).Text
+	if !strings.Contains(errText, `"feedback:write", "mcp:write"`) {
+		t.Errorf("RequireAnyScope(no token) text = %q, want quoted scopes", errText)
+	}
+
+	fallbackGated := RequireAnyScopeWithFallback(
+		[]string{"feedback:write", "mcp:write"},
+		func(_ context.Context, scopes []string) bool {
+			return len(scopes) == 2 && scopes[1] == "mcp:write"
+		},
+		func(_ context.Context, _ *mcp.CallToolRequest, _ in) (*mcp.CallToolResult, out, error) {
+			called = true
+			return &mcp.CallToolResult{}, out{OK: true}, nil
+		},
+	)
+	res, gotOut, err := fallbackGated(t.Context(), nil, in{})
+	if err != nil {
+		t.Fatalf("RequireAnyScopeWithFallback(allowed) err = %v, want nil", err)
+	}
+	if res.IsError || !called || !gotOut.OK {
+		t.Errorf("RequireAnyScopeWithFallback(allowed) IsError=%v called=%v OK=%v, want false/true/true", res.IsError, called, gotOut.OK)
+	}
+}
+
 func TestValidateRedirectURI_AndFormat(t *testing.T) {
 	if !ValidateRedirectURI("http://127.0.0.1:8080/cb", "http://127.0.0.1:54321/cb") {
 		t.Error("ValidateRedirectURI(http loopback different port) = false, want true")

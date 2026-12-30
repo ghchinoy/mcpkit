@@ -629,6 +629,192 @@ func TestAttach_RequiredScopeAndAuthorizer(t *testing.T) {
 	}
 }
 
+func TestAttach_SharedRateLimiterAcrossPerRequestServers(t *testing.T) {
+	sink := &memorySink{}
+	sharedLimiter := NewRateLimiter(RateLimitConfig{PerHour: 1, Burst: 2})
+
+	// Simulate a stateless server that constructs a fresh *mcp.Server per HTTP POST.
+	mux := transport.NewMultiplexer(
+		func(*http.Request) *mcp.Server {
+			srv := mcp.NewServer(&mcp.Implementation{Name: "per-req-srv", Version: "1.0.0"}, nil)
+			if err := Attach(srv, &Options{
+				Sink:        sink,
+				RateLimiter: sharedLimiter,
+			}); err != nil {
+				t.Errorf("Attach(per-request server) err = %v, want nil", err)
+			}
+			return srv
+		},
+		&transport.MultiplexerOptions{Logger: slog.New(slog.DiscardHandler)},
+	)
+	ts := httptest.NewServer(mux)
+	t.Cleanup(ts.Close)
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "stateless-client", Version: "1.0.0"}, nil)
+	cs, err := client.Connect(t.Context(), &mcp.StreamableClientTransport{
+		Endpoint:             ts.URL,
+		DisableStandaloneSSE: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("client.Connect(%q) err = %v, want nil", ts.URL, err)
+	}
+	t.Cleanup(func() { _ = cs.Close() })
+
+	for attempt := range 2 {
+		res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{
+			Name:      DefaultToolName,
+			Arguments: map[string]any{"message": fmt.Sprintf("attempt %d", attempt)},
+		})
+		if err != nil || res.IsError {
+			t.Fatalf("per-request CallTool attempt %d: err=%v isError=%v, want accepted", attempt, err, res.IsError)
+		}
+	}
+
+	// Third request hits a brand-new *mcp.Server instance but shares the exhausted limiter.
+	res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{
+		Name:      DefaultToolName,
+		Arguments: map[string]any{"message": "exceeds shared burst"},
+	})
+	if err != nil || !res.IsError {
+		t.Fatalf("per-request CallTool 3rd attempt: err=%v isError=%v, want rate-limited error", err, res.IsError)
+	}
+	if len(sink.snapshot()) != 2 {
+		t.Errorf("sink entries = %d, want 2", len(sink.snapshot()))
+	}
+
+	disabledLimiter := NewRateLimiter(RateLimitConfig{Disabled: true})
+	if !disabledLimiter.Allow("any-caller") {
+		t.Error("NewRateLimiter(Disabled: true).Allow(\"any-caller\") = false, want true")
+	}
+}
+
+func TestAttach_RequiredScopesORAndTokenInfoExtractor(t *testing.T) {
+	type customTokenKey struct{}
+
+	sink := &memorySink{}
+	server := mcp.NewServer(&mcp.Implementation{Name: "pat-srv", Version: "1.0.0"}, nil)
+	err := Attach(server, &Options{
+		Sink:           sink,
+		RequiredScope:  "feedback:write",
+		RequiredScopes: []string{"mcp:write", "feedback:write"},
+		TokenInfoExtractor: func(ctx context.Context) *sdkauth.TokenInfo {
+			info, _ := ctx.Value(customTokenKey{}).(*sdkauth.TokenInfo)
+			return info
+		},
+		RateLimit: RateLimitConfig{Disabled: true},
+	})
+	if err != nil {
+		t.Fatalf("Attach(RequiredScopes + TokenInfoExtractor) err = %v, want nil", err)
+	}
+
+	var currentToken *sdkauth.TokenInfo
+	var tokenMu sync.Mutex
+	setToken := func(info *sdkauth.TokenInfo) {
+		tokenMu.Lock()
+		defer tokenMu.Unlock()
+		currentToken = info
+	}
+
+	mux := transport.NewMultiplexer(
+		func(*http.Request) *mcp.Server { return server },
+		&transport.MultiplexerOptions{Logger: slog.New(slog.DiscardHandler)},
+	)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tokenMu.Lock()
+		tok := currentToken
+		tokenMu.Unlock()
+		if tok != nil {
+			r = r.WithContext(context.WithValue(r.Context(), customTokenKey{}, tok))
+		}
+		mux.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "pat-host", Version: "1.0.0"}, nil)
+	cs, err := client.Connect(t.Context(), &mcp.StreamableClientTransport{
+		Endpoint:             ts.URL,
+		DisableStandaloneSSE: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("client.Connect(%q) err = %v, want nil", ts.URL, err)
+	}
+	t.Cleanup(func() { _ = cs.Close() })
+
+	// 1. Missing token in custom context key is rejected.
+	setToken(nil)
+	res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{
+		Name:      DefaultToolName,
+		Arguments: map[string]any{"message": "unauthenticated"},
+	})
+	if err != nil || !res.IsError {
+		t.Fatalf("CallTool(nil custom token): err=%v isError=%v, want IsError=true", err, res.IsError)
+	}
+
+	// 2. Insufficient scope is rejected with OR scope list.
+	setToken(&sdkauth.TokenInfo{UserID: "pat-user-1", Scopes: []string{"books:read"}})
+	res, err = cs.CallTool(t.Context(), &mcp.CallToolParams{
+		Name:      DefaultToolName,
+		Arguments: map[string]any{"message": "read-only token"},
+	})
+	if err != nil || !res.IsError {
+		t.Fatalf("CallTool(insufficient scope): err=%v isError=%v, want IsError=true", err, res.IsError)
+	}
+	deniedText := res.Content[0].(*mcp.TextContent).Text
+	if !strings.Contains(deniedText, `"feedback:write", "mcp:write"`) {
+		t.Errorf("CallTool(insufficient scope) text = %q, want both scopes listed", deniedText)
+	}
+
+	// 3. Matching second OR scope succeeds and populates Subject + ClientID via TokenInfoExtractor.
+	setToken(&sdkauth.TokenInfo{
+		UserID: "pat-user-2",
+		Scopes: []string{"mcp:write"},
+		Extra:  map[string]any{"client_id": "bookmobile-pat"},
+	})
+	res, err = cs.CallTool(t.Context(), &mcp.CallToolParams{
+		Name:      DefaultToolName,
+		Arguments: map[string]any{"message": "accepted via mcp:write"},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("CallTool(mcp:write): err=%v isError=%v, want accepted", err, res.IsError)
+	}
+
+	entries := sink.snapshot()
+	if len(entries) != 1 {
+		t.Fatalf("sink entries = %d, want 1", len(entries))
+	}
+	if entries[0].Subject != "pat-user-2" || entries[0].ClientID != "bookmobile-pat" {
+		t.Errorf("entry caller = (%q, %q), want (%q, %q)", entries[0].Subject, entries[0].ClientID, "pat-user-2", "bookmobile-pat")
+	}
+
+	// 4. Default go-sdk TokenInfoFromContext path also honors RequiredScopes OR.
+	sink2 := &memorySink{}
+	srv2 := mcp.NewServer(&mcp.Implementation{Name: "sdk-or-srv", Version: "1.0.0"}, nil)
+	if err := Attach(srv2, &Options{
+		Sink:           sink2,
+		RequiredScopes: []string{"feedback:write", "books:write"},
+		RateLimit:      RateLimitConfig{Disabled: true},
+	}); err != nil {
+		t.Fatalf("Attach(sdk RequiredScopes) err = %v, want nil", err)
+	}
+	cs2 := startTestMCPClient(t, srv2, func() *sdkauth.TokenInfo {
+		return &sdkauth.TokenInfo{
+			UserID:     "oauth-user",
+			Scopes:     []string{"books:write"},
+			Expiration: time.Now().Add(time.Hour),
+		}
+	})
+	res, err = cs2.CallTool(t.Context(), &mcp.CallToolParams{
+		Name:      DefaultToolName,
+		Arguments: map[string]any{"message": "accepted via sdk RequiredScopes"},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("CallTool(sdk books:write): err=%v isError=%v, want accepted", err, res.IsError)
+	}
+	if len(sink2.snapshot()) != 1 {
+		t.Errorf("sink2 entries = %d, want 1", len(sink2.snapshot()))
+	}
+}
+
 func TestFeedbackHandler_SinkErrorRedacted(t *testing.T) {
 	var logBuf bytes.Buffer
 	logger := telemetry.NewCloudLoggingLogger(&logBuf, slog.LevelInfo)

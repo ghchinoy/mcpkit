@@ -1,15 +1,18 @@
 // Package telemetry provides Cloud Logging compatible JSON slog formatting,
-// X-Cloud-Trace-Context correlation, canonical MCP receiving middleware
+// X-Cloud-Trace-Context and W3C traceparent correlation (trace, spanId, and
+// trace_sampled), canonical MCP receiving middleware
 // (event="mcp_request_completed"), stateless server log-level filtering, and
 // an opt-in ServerHooks extension seam for downstream OpenTelemetry wiring.
 package telemetry
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -126,12 +129,22 @@ func StatelessServerLogger(base *slog.Logger) *slog.Logger {
 // NormalizeTraceID validates that raw is a 32-character non-zero hexadecimal
 // Cloud Trace ID and returns it normalized to lowercase ASCII hex.
 func NormalizeTraceID(raw string) (string, bool) {
-	if len(raw) != 32 {
+	return normalizeHexID(raw, 32)
+}
+
+// NormalizeSpanID validates that raw is a 16-character non-zero hexadecimal
+// Cloud Trace / W3C span ID and returns it normalized to lowercase ASCII hex.
+func NormalizeSpanID(raw string) (string, bool) {
+	return normalizeHexID(raw, 16)
+}
+
+func normalizeHexID(raw string, wantLen int) (string, bool) {
+	if len(raw) != wantLen {
 		return "", false
 	}
 	var buf [32]byte
 	nonZero := false
-	for i := range 32 {
+	for i := range wantLen {
 		c := raw[i]
 		switch {
 		case c >= '0' && c <= '9':
@@ -152,7 +165,114 @@ func NormalizeTraceID(raw string) (string, bool) {
 	if !nonZero {
 		return "", false
 	}
-	return string(buf[:]), true
+	return string(buf[:wantLen]), true
+}
+
+type traceContext struct {
+	traceID    string
+	spanID     string
+	sampled    bool
+	hasSampled bool
+}
+
+func parseTraceContext(r *http.Request) (traceContext, bool) {
+	if tc, ok := parseCloudTraceContext(r.Header.Get("X-Cloud-Trace-Context")); ok {
+		return tc, true
+	}
+	return parseW3CTraceparent(r.Header.Get("traceparent"))
+}
+
+// parseCloudTraceContext parses GCP's X-Cloud-Trace-Context header:
+// "<TRACE_ID>[/<SPAN_ID>][;o=<TRACE_TRUE>]".
+// SPAN_ID is an unsigned 64-bit decimal integer, formatted as 16-char lowercase
+// zero-padded hex for Cloud Logging's logging.googleapis.com/spanId field.
+func parseCloudTraceContext(raw string) (traceContext, bool) {
+	header := strings.TrimSpace(raw)
+	if header == "" {
+		return traceContext{}, false
+	}
+	mainPart, optsPart, hasOpts := strings.Cut(header, ";")
+	rawTrace, rawSpan, hasSpan := strings.Cut(mainPart, "/")
+
+	traceID, ok := NormalizeTraceID(strings.TrimSpace(rawTrace))
+	if !ok {
+		return traceContext{}, false
+	}
+	tc := traceContext{traceID: traceID}
+
+	if hasSpan {
+		trimmedSpan := strings.TrimSpace(rawSpan)
+		if spanVal, err := strconv.ParseUint(trimmedSpan, 10, 64); err == nil && spanVal != 0 {
+			tc.spanID = fmt.Sprintf("%016x", spanVal)
+		}
+	}
+
+	if hasOpts {
+		for opt := range strings.SplitSeq(optsPart, ";") {
+			k, v, found := strings.Cut(strings.TrimSpace(opt), "=")
+			if !found || strings.TrimSpace(k) != "o" {
+				continue
+			}
+			switch strings.TrimSpace(v) {
+			case "1":
+				tc.sampled = true
+				tc.hasSampled = true
+			case "0":
+				tc.sampled = false
+				tc.hasSampled = true
+			}
+		}
+	}
+	return tc, true
+}
+
+// parseW3CTraceparent parses W3C Trace Context traceparent headers:
+// "<version>-<32-hex-trace>-<16-hex-span>-<2-hex-flags>".
+func parseW3CTraceparent(raw string) (traceContext, bool) {
+	header := strings.TrimSpace(raw)
+	if header == "" {
+		return traceContext{}, false
+	}
+	parts := strings.Split(header, "-")
+	if len(parts) < 4 {
+		return traceContext{}, false
+	}
+	version, ok := parseHexByte(parts[0])
+	if !ok || version == 0xff {
+		return traceContext{}, false
+	}
+	if version == 0x00 && len(parts) != 4 {
+		return traceContext{}, false
+	}
+	traceID, ok := NormalizeTraceID(parts[1])
+	if !ok {
+		return traceContext{}, false
+	}
+	spanID, ok := NormalizeSpanID(parts[2])
+	if !ok {
+		return traceContext{}, false
+	}
+	flags, ok := parseHexByte(parts[3])
+	if !ok {
+		return traceContext{}, false
+	}
+	return traceContext{
+		traceID:    traceID,
+		spanID:     spanID,
+		sampled:    (flags & 0x01) != 0,
+		hasSampled: true,
+	}, true
+}
+
+func parseHexByte(raw string) (byte, bool) {
+	if len(raw) != 2 {
+		return 0, false
+	}
+	val, err := strconv.ParseUint(raw, 16, 8)
+	if err != nil {
+		return 0, false
+	}
+	return byte(val), true
 }
 
 func defaultTraceProjectID() string {
@@ -224,7 +344,8 @@ func NewRequestLoggerFunc(opts ...RequestLoggerOption) func(*http.Request) *slog
 }
 
 // RequestLogger returns a slog.Logger enriched with remoteIP, path, and
-// Cloud Trace correlation fields extracted from X-Cloud-Trace-Context when valid.
+// Cloud Trace correlation fields (trace, spanId, and trace_sampled) extracted
+// from X-Cloud-Trace-Context or W3C traceparent when valid.
 func RequestLogger(r *http.Request, opts ...RequestLoggerOption) *slog.Logger {
 	cfg := requestLoggerConfig{}
 	for _, opt := range opts {
@@ -247,25 +368,36 @@ func buildRequestLogger(base *slog.Logger, r *http.Request, hops int, proj strin
 	if r == nil {
 		return base
 	}
-	if traceHeader := strings.TrimSpace(r.Header.Get("X-Cloud-Trace-Context")); traceHeader != "" {
-		traceID, _, _ := strings.Cut(traceHeader, "/")
-		if traceID, ok := NormalizeTraceID(strings.TrimSpace(traceID)); ok {
-			key, val := "traceId", traceID
-			if proj != "" {
-				key = "logging.googleapis.com/trace"
-				val = "projects/" + proj + "/traces/" + traceID
-			}
-			return base.With(
-				"remoteIP", netsec.ClientIP(r, hops),
-				"path", r.URL.Path,
-				key, val,
-			)
-		}
-	}
-	return base.With(
+	attrs := make([]any, 0, 10)
+	attrs = append(attrs,
 		"remoteIP", netsec.ClientIP(r, hops),
 		"path", r.URL.Path,
 	)
+	if tc, ok := parseTraceContext(r); ok {
+		attrs = appendTraceAttrs(attrs, tc, proj)
+	}
+	return base.With(attrs...)
+}
+
+func appendTraceAttrs(attrs []any, tc traceContext, proj string) []any {
+	if proj != "" {
+		attrs = append(attrs, "logging.googleapis.com/trace", "projects/"+proj+"/traces/"+tc.traceID)
+		if tc.spanID != "" {
+			attrs = append(attrs, "logging.googleapis.com/spanId", tc.spanID)
+		}
+		if tc.hasSampled {
+			attrs = append(attrs, "logging.googleapis.com/trace_sampled", tc.sampled)
+		}
+		return attrs
+	}
+	attrs = append(attrs, "traceId", tc.traceID)
+	if tc.spanID != "" {
+		attrs = append(attrs, "spanId", tc.spanID)
+	}
+	if tc.hasSampled {
+		attrs = append(attrs, "traceSampled", tc.sampled)
+	}
+	return attrs
 }
 
 type contextKey int
