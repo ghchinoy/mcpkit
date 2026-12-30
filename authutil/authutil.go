@@ -1,7 +1,11 @@
 // Package authutil provides stateless OAuth 2.1 and MCP authorization helpers:
-// generic per-tool RequireScope gating on go-sdk/auth, SSRF-safe Client ID
-// Metadata Document (CIMD) resolution, RFC 8252 loopback redirect validation,
-// RFC 8707 resource matching, and proxy-aware RequestBaseURL derivation.
+// generic per-tool RequireScope / RequireAnyScope gating on go-sdk/auth,
+// SSRF-safe Client ID Metadata Document (CIMD) resolution and caching,
+// RFC 7636 PKCE S256 and RFC 9207 authorization redirect helpers, RFC 7591
+// public-client DCR validation, RFC 8414 / RFC 9728 discovery handlers,
+// RFC 6749/6750 error and WWW-Authenticate challenge helpers, RFC 8252 loopback
+// redirect validation, RFC 8707 resource matching, and proxy-aware
+// RequestBaseURL derivation.
 package authutil
 
 import (
@@ -192,8 +196,26 @@ var defaultCIMDClient = sync.OnceValue(func() *http.Client {
 // redirects cannot spoof client metadata. When client is nil, a shared pooled
 // netsec.SafeHTTPClient() instance is reused across calls.
 func FetchCIMD(ctx context.Context, client *http.Client, metadataURL string) (ClientMetadata, error) {
+	res, err := fetchCIMDWithHeaders(ctx, client, metadataURL, "")
+	if err != nil {
+		return ClientMetadata{}, err
+	}
+	return res.doc, nil
+}
+
+type cimdFetchResult struct {
+	doc         ClientMetadata
+	etag        string
+	maxAgeSec   int64
+	hasMaxAge   bool
+	noCache     bool
+	noStore     bool
+	notModified bool
+}
+
+func fetchCIMDWithHeaders(ctx context.Context, client *http.Client, metadataURL, ifNoneMatch string) (cimdFetchResult, error) {
 	if !isValidCIMDURL(metadataURL) {
-		return ClientMetadata{}, fmt.Errorf("invalid CIMD client_id URL %q", metadataURL)
+		return cimdFetchResult{}, fmt.Errorf("invalid CIMD client_id URL %q", metadataURL)
 	}
 	httpClient := defaultCIMDClient()
 	if client != nil {
@@ -208,36 +230,61 @@ func FetchCIMD(ctx context.Context, client *http.Client, metadataURL string) (Cl
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, metadataURL, nil)
 	if err != nil {
-		return ClientMetadata{}, fmt.Errorf("creating CIMD request: %w", err)
+		return cimdFetchResult{}, fmt.Errorf("creating CIMD request: %w", err)
 	}
 	req.Header.Set("Accept", "application/json")
+	if ifNoneMatch != "" {
+		req.Header.Set("If-None-Match", ifNoneMatch)
+	}
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return ClientMetadata{}, fmt.Errorf("fetching CIMD metadata: %w", err)
+		return cimdFetchResult{}, fmt.Errorf("fetching CIMD metadata: %w", err)
 	}
 	defer resp.Body.Close()
 
+	cc := parseCacheControl(resp.Header.Get("Cache-Control"))
+	etag := strings.TrimSpace(resp.Header.Get("ETag"))
+
+	if resp.StatusCode == http.StatusNotModified && ifNoneMatch != "" {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+		return cimdFetchResult{
+			etag:        etag,
+			maxAgeSec:   cc.maxAgeSec,
+			hasMaxAge:   cc.hasMaxAge,
+			noCache:     cc.noCache,
+			noStore:     cc.noStore,
+			notModified: true,
+		}, nil
+	}
+
 	if resp.StatusCode != http.StatusOK {
-		return ClientMetadata{}, fmt.Errorf("CIMD endpoint returned status %d", resp.StatusCode)
+		return cimdFetchResult{}, fmt.Errorf("CIMD endpoint returned status %d", resp.StatusCode)
 	}
 
 	var doc ClientMetadata
 	if err := json.NewDecoder(io.LimitReader(resp.Body, MaxCIMDResponseBytes)).Decode(&doc); err != nil {
-		return ClientMetadata{}, fmt.Errorf("decoding CIMD metadata: %w", err)
+		return cimdFetchResult{}, fmt.Errorf("decoding CIMD metadata: %w", err)
 	}
 	if doc.ClientID != metadataURL {
-		return ClientMetadata{}, fmt.Errorf("CIMD client_id %q does not match URL %q", doc.ClientID, metadataURL)
+		return cimdFetchResult{}, fmt.Errorf("CIMD client_id %q does not match URL %q", doc.ClientID, metadataURL)
 	}
 	if len(doc.RedirectURIs) == 0 {
-		return ClientMetadata{}, errors.New("CIMD metadata declares no redirect_uris")
+		return cimdFetchResult{}, errors.New("CIMD metadata declares no redirect_uris")
 	}
 	for _, uri := range doc.RedirectURIs {
 		if !IsValidRedirectURIFormat(uri) {
-			return ClientMetadata{}, fmt.Errorf("CIMD metadata contains invalid redirect_uri %q", uri)
+			return cimdFetchResult{}, fmt.Errorf("CIMD metadata contains invalid redirect_uri %q", uri)
 		}
 	}
-	return doc, nil
+	return cimdFetchResult{
+		doc:       doc,
+		etag:      etag,
+		maxAgeSec: cc.maxAgeSec,
+		hasMaxAge: cc.hasMaxAge,
+		noCache:   cc.noCache,
+		noStore:   cc.noStore,
+	}, nil
 }
 
 func isValidCIMDURL(raw string) bool {
