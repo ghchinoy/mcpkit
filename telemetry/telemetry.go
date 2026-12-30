@@ -14,6 +14,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ghchinoy/mcpkit/netsec"
@@ -28,8 +29,12 @@ const (
 	// TransportLegacySSE identifies the deprecated MCP SSE transport.
 	TransportLegacySSE = "sse"
 
+	// TransportStdio identifies the MCP stdio transport for CLI and local servers.
+	TransportStdio = "stdio"
+
 	clientInfoMetaKey    = "io.modelcontextprotocol/clientInfo"
 	maxClientFieldLength = 64
+	maxRequestAttrs      = 32
 )
 
 // ServerHooks defines optional extension seams so downstream servers can attach
@@ -44,12 +49,23 @@ type ServerHooks struct {
 // K_SERVICE is set (Cloud Run) or LOG_FORMAT=json is configured. Otherwise it
 // returns a human-readable text logger on stderr for local development.
 func NewLogger() *slog.Logger {
+	return newLoggerForWriters(os.Stdout, os.Stderr)
+}
+
+// NewStderrLogger returns a slog.Logger guaranteed to write exclusively to
+// os.Stderr even when K_SERVICE or LOG_FORMAT=json is set. Use this in stdio
+// MCP servers so diagnostic output never corrupts JSON-RPC framing on stdout.
+func NewStderrLogger() *slog.Logger {
+	return newLoggerForWriters(os.Stderr, os.Stderr)
+}
+
+func newLoggerForWriters(jsonWriter, textWriter io.Writer) *slog.Logger {
 	useJSON := strings.TrimSpace(os.Getenv("K_SERVICE")) != "" ||
 		strings.EqualFold(strings.TrimSpace(os.Getenv("LOG_FORMAT")), "json")
 	if useJSON {
-		return NewCloudLoggingLogger(os.Stdout, slog.LevelInfo)
+		return NewCloudLoggingLogger(jsonWriter, slog.LevelInfo)
 	}
-	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	return slog.New(slog.NewTextHandler(textWriter, &slog.HandlerOptions{Level: slog.LevelInfo}))
 }
 
 // NewCloudLoggingLogger creates a JSON slog.Logger formatted for Google Cloud
@@ -407,7 +423,91 @@ const (
 	transportContextKey
 	protocolVersionContextKey
 	clientFallbackContextKey
+	requestAttrsContextKey
 )
+
+var reservedCanonicalKeys = map[string]struct{}{
+	"event":            {},
+	"method":           {},
+	"transport":        {},
+	"duration_ms":      {},
+	"duration_us":      {},
+	"is_error":         {},
+	"ok":               {},
+	"severity":         {},
+	"message":          {},
+	"level":            {},
+	"msg":              {},
+	"time":             {},
+	"protocol_version": {},
+	"client_name":      {},
+	"client_version":   {},
+	"tool":             {},
+	"prompt":           {},
+	"resource":         {},
+	"sub":              {},
+	"client_id":        {},
+}
+
+type requestAttrCollector struct {
+	mu    sync.Mutex
+	attrs []slog.Attr
+}
+
+func (c *requestAttrCollector) add(attrs ...slog.Attr) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, a := range attrs {
+		if a.Key == "" || isReservedCanonicalKey(a.Key) {
+			continue
+		}
+		replaced := false
+		for i, existing := range c.attrs {
+			if existing.Key == a.Key {
+				c.attrs[i] = a
+				replaced = true
+				break
+			}
+		}
+		if !replaced && len(c.attrs) < maxRequestAttrs {
+			c.attrs = append(c.attrs, a)
+		}
+	}
+}
+
+func (c *requestAttrCollector) snapshot() []slog.Attr {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.attrs) == 0 {
+		return nil
+	}
+	out := make([]slog.Attr, len(c.attrs))
+	copy(out, c.attrs)
+	return out
+}
+
+func isReservedCanonicalKey(key string) bool {
+	if _, reserved := reservedCanonicalKeys[key]; reserved {
+		return true
+	}
+	return strings.HasPrefix(key, "logging.googleapis.com/")
+}
+
+// AddAttrs attaches low-cardinality domain slog attributes to the active MCP
+// request context so MCPTelemetryMiddleware flushes them onto the single
+// canonical mcp_request_completed log entry.
+//
+// AddAttrs is safe for concurrent use by sub-goroutines, ignores reserved
+// canonical telemetry keys, caps stored attributes at 32 per request, and acts
+// as a safe no-op when called outside MCPTelemetryMiddleware.
+func AddAttrs(ctx context.Context, attrs ...slog.Attr) {
+	if ctx == nil || len(attrs) == 0 {
+		return
+	}
+	if c, ok := ctx.Value(requestAttrsContextKey).(*requestAttrCollector); ok && c != nil {
+		c.add(attrs...)
+	}
+}
 
 // ContextWithLogger attaches a request-scoped slog.Logger to ctx.
 func ContextWithLogger(ctx context.Context, logger *slog.Logger) context.Context {
@@ -570,10 +670,13 @@ func parseClientInfoValue(v any) (string, string) {
 
 // MCPTelemetryMiddleware returns a go-sdk receiving middleware that emits one
 // canonical structured completion event (event="mcp_request_completed") across
-// both Streamable HTTP and legacy SSE transports.
+// Streamable HTTP, legacy SSE, and stdio transports.
 func MCPTelemetryMiddleware(fallbackLogger *slog.Logger) mcp.Middleware {
 	return func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			collector := &requestAttrCollector{}
+			ctx = context.WithValue(ctx, requestAttrsContextKey, collector)
+
 			start := time.Now()
 			res, err := next(ctx, method, req)
 			elapsed := time.Since(start)
@@ -611,24 +714,7 @@ func MCPTelemetryMiddleware(fallbackLogger *slog.Logger) mcp.Middleware {
 			}
 
 			if req != nil && mcp.HasParams(req) {
-				switch p := req.GetParams().(type) {
-				case *mcp.CallToolParamsRaw:
-					if p != nil && p.Name != "" {
-						attrs = append(attrs, "tool", p.Name)
-					}
-				case *mcp.CallToolParams:
-					if p != nil && p.Name != "" {
-						attrs = append(attrs, "tool", p.Name)
-					}
-				case *mcp.GetPromptParams:
-					if p != nil && p.Name != "" {
-						attrs = append(attrs, "prompt", p.Name)
-					}
-				case *mcp.ReadResourceParams:
-					if p != nil && p.URI != "" {
-						attrs = append(attrs, "resource", p.URI)
-					}
-				}
+				attrs = appendTargetAttrs(attrs, req.GetParams())
 			}
 
 			if info := sdkauth.TokenInfoFromContext(ctx); info != nil {
@@ -638,6 +724,10 @@ func MCPTelemetryMiddleware(fallbackLogger *slog.Logger) mcp.Middleware {
 				if cid, ok := info.Extra["client_id"].(string); ok && cid != "" {
 					attrs = append(attrs, "client_id", cid)
 				}
+			}
+
+			for _, domainAttr := range collector.snapshot() {
+				attrs = append(attrs, domainAttr)
 			}
 
 			logger := LoggerFromContext(ctx, fallbackLogger)
@@ -650,4 +740,26 @@ func MCPTelemetryMiddleware(fallbackLogger *slog.Logger) mcp.Middleware {
 			return res, err
 		}
 	}
+}
+
+func appendTargetAttrs(attrs []any, params mcp.Params) []any {
+	switch p := params.(type) {
+	case *mcp.CallToolParamsRaw:
+		if p != nil && p.Name != "" {
+			return append(attrs, "tool", p.Name)
+		}
+	case *mcp.CallToolParams:
+		if p != nil && p.Name != "" {
+			return append(attrs, "tool", p.Name)
+		}
+	case *mcp.GetPromptParams:
+		if p != nil && p.Name != "" {
+			return append(attrs, "prompt", p.Name)
+		}
+	case *mcp.ReadResourceParams:
+		if p != nil && p.URI != "" {
+			return append(attrs, "resource", p.URI)
+		}
+	}
+	return attrs
 }

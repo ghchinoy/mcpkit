@@ -18,6 +18,10 @@ import (
 // by StreamableHTTPHandler without issuing server-to-client JSON-RPC pings.
 const DefaultStreamKeepAlive = 25 * time.Second
 
+// DefaultMaxHeaderBytes caps HTTP request headers on servers created by
+// NewHTTPServer (1 MiB).
+const DefaultMaxHeaderBytes = 1 << 20
+
 // MultiplexerOptions configures NewMultiplexer.
 type MultiplexerOptions struct {
 	Logger                 *slog.Logger
@@ -135,18 +139,24 @@ func (m *Multiplexer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	m.sseHandler.ServeHTTP(w, r.WithContext(telemetry.ContextWithTransport(ctx, telemetry.TransportLegacySSE)))
 }
 
-// NewHTTPServer returns an *http.Server tuned for dual-transport MCP servers.
-// WriteTimeout is intentionally 0 so long-lived subscriptions/listen and legacy
-// GET /sse streams are not forcibly severed after a fixed write deadline;
-// per-request cancellation (PropagateRequestCancellation) and StreamKeepAlive
-// govern stream lifetimes instead.
+// NewHTTPServer returns an *http.Server tuned for MCP Streamable HTTP and
+// legacy SSE workloads.
+//
+// ReadHeaderTimeout (10s) mitigates Slowloris header stalls and MaxHeaderBytes
+// (1 MiB) caps header allocations, while ReadTimeout is intentionally 0 so slow
+// clients and multi-megabyte inline payloads are not truncated mid-body (pair
+// with netsec.MaxBodyBytes for per-endpoint body caps). WriteTimeout is
+// intentionally 0 so long-lived subscriptions/listen, media generation calls,
+// and legacy GET /sse streams are not severed after a fixed write deadline;
+// PropagateRequestCancellation and StreamKeepAlive govern stream lifetimes.
 func NewHTTPServer(addr string, handler http.Handler) *http.Server {
 	return &http.Server{
 		Addr:              addr,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       30 * time.Second,
+		ReadTimeout:       0,
 		WriteTimeout:      0,
 		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    DefaultMaxHeaderBytes,
 	}
 }

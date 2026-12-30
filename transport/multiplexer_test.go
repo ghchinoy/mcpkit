@@ -19,8 +19,14 @@ func TestNewHTTPServer_ZeroWriteTimeout(t *testing.T) {
 	if srv.WriteTimeout != 0 {
 		t.Errorf("NewHTTPServer WriteTimeout = %v, want 0", srv.WriteTimeout)
 	}
+	if srv.ReadTimeout != 0 {
+		t.Errorf("NewHTTPServer ReadTimeout = %v, want 0", srv.ReadTimeout)
+	}
 	if srv.ReadHeaderTimeout == 0 {
 		t.Error("NewHTTPServer ReadHeaderTimeout = 0, want positive timeout")
+	}
+	if srv.MaxHeaderBytes != DefaultMaxHeaderBytes {
+		t.Errorf("NewHTTPServer MaxHeaderBytes = %d, want %d", srv.MaxHeaderBytes, DefaultMaxHeaderBytes)
 	}
 }
 
