@@ -147,6 +147,10 @@ type Result struct {
 }
 
 // RateLimitConfig tunes the built-in per-subject/per-client token bucket.
+// Callers without a verified Subject or ClientID share a single "anonymous"
+// bucket; pair feedback.Attach with netsec.IPRateLimiter or a trusted
+// server-derived SubjectExtractor if unauthenticated callers need per-client
+// isolation.
 type RateLimitConfig struct {
 	// PerHour sets the sustained refill rate per caller (default 5.0).
 	PerHour float64
@@ -162,7 +166,10 @@ type RateLimitConfig struct {
 }
 
 // SubjectExtractor resolves authenticated caller identity (subject and OAuth
-// client ID) from ctx. When nil, Attach inspects go-sdk auth.TokenInfoFromContext.
+// client ID) from ctx. When nil, Attach inspects TokenInfoExtractor (or go-sdk
+// auth.TokenInfoFromContext). Unauthenticated callers with empty sub and
+// clientID share the "anonymous" rate-limit bucket; never derive rate-limit
+// identities from untrusted client metadata or User-Agent headers.
 type SubjectExtractor func(ctx context.Context) (sub, clientID string)
 
 // Options configures the opt-in feedback tool registered by Attach.
@@ -487,7 +494,7 @@ func (h *feedbackHandler) handle(ctx context.Context, req *mcp.CallToolRequest, 
 	protocolVersion := extractProtocolVersion(ctx, req)
 
 	if h.limiter != nil {
-		limitKey := rateLimitCallerKey(sub, clientID, clientName)
+		limitKey := rateLimitCallerKey(sub, clientID)
 		if !h.limiter.Allow(limitKey) {
 			return toolErrorResult("Feedback rate limit exceeded. Please wait before submitting additional feedback."), nil, nil
 		}
@@ -633,15 +640,12 @@ func newFeedbackID() string {
 	return "fb_" + hex.EncodeToString(raw[:])
 }
 
-func rateLimitCallerKey(sub, clientID, clientName string) string {
+func rateLimitCallerKey(sub, clientID string) string {
 	if sub != "" {
 		return "sub:" + sub
 	}
 	if clientID != "" {
 		return "cid:" + clientID
-	}
-	if clientName != "" {
-		return "client:" + clientName
 	}
 	return "anonymous"
 }

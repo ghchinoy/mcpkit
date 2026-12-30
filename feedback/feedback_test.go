@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -560,6 +561,58 @@ func TestFeedbackHandler_RateLimitAndIsolation(t *testing.T) {
 	}
 }
 
+func TestFeedbackHandler_SpoofedClientNameCannotBypassRateLimit(t *testing.T) {
+	sink := &memorySink{}
+	h := newFeedbackHandler(normalizeOptions(&Options{
+		Sink: sink,
+		RateLimit: RateLimitConfig{
+			PerHour:    2,
+			Burst:      2,
+			MaxEntries: 4,
+		},
+	}))
+
+	// Unauthenticated caller rotating _meta clientInfo.name and User-Agent fallback
+	// must share the single "anonymous" bucket and cannot fill MaxEntries.
+	for i := range 6 {
+		ctx := telemetry.ContextWithClientFallback(t.Context(), fmt.Sprintf("spoof-ua-%d", i))
+		req := &mcp.CallToolRequest{
+			Params: &mcp.CallToolParamsRaw{
+				Meta: mcp.Meta{
+					clientInfoMetaKey: map[string]any{
+						"name": fmt.Sprintf("spoof-client-%d", i),
+					},
+				},
+			},
+		}
+		res, _, err := h.handle(ctx, req, Args{Message: fmt.Sprintf("probe %d", i)})
+		if err != nil {
+			t.Fatalf("handle(spoof %d) err = %v, want nil", i, err)
+		}
+		wantErr := i >= 2
+		if res.IsError != wantErr {
+			t.Errorf("handle(spoof %d).IsError = %v, want %v", i, res.IsError, wantErr)
+		}
+	}
+
+	// Authenticated caller must still get its own fresh bucket (not starved by overflow).
+	authCtx := withTokenInfo(t, t.Context(), &sdkauth.TokenInfo{
+		UserID:     "legit-user",
+		Expiration: time.Now().Add(time.Hour),
+	})
+	res, _, err := h.handle(authCtx, nil, Args{Message: "authenticated user feedback"})
+	if err != nil || res.IsError {
+		t.Fatalf("handle(legit-user after spoof probes) err=%v isError=%v, want accepted", err, res.IsError)
+	}
+	entries := sink.snapshot()
+	if len(entries) != 3 {
+		t.Fatalf("sink entries = %d, want 3 (2 anonymous + 1 legit-user)", len(entries))
+	}
+	if entries[0].ClientName != "spoof-client-0" {
+		t.Errorf("entries[0].ClientName = %q, want telemetry metadata preserved", entries[0].ClientName)
+	}
+}
+
 func TestAttach_RequiredScopeAndAuthorizer(t *testing.T) {
 	sink := &memorySink{}
 	server := mcp.NewServer(&mcp.Implementation{Name: "auth-srv", Version: "1.0.0"}, nil)
@@ -970,6 +1023,71 @@ func TestJSONLSink_ConcurrentBoundsAndSymlinkRefusal(t *testing.T) {
 	}
 	if err := linkSink.Write(t.Context(), sample); err == nil || !strings.Contains(err.Error(), "symlink") {
 		t.Errorf("linkSink.Write(%q) err = %v, want symlink refusal", linkPath, err)
+	}
+
+	// Verify directory-like paths are rejected at construction.
+	for _, badPath := range []string{dir + "/", ".", ".."} {
+		if _, err := NewJSONLSink(badPath); err == nil {
+			t.Errorf("NewJSONLSink(%q) err = nil, want validation error", badPath)
+		}
+	}
+
+	// Verify parent-directory symlink refusal.
+	outsideDir := t.TempDir()
+	linkDir := filepath.Join(dir, "parent-link")
+	if err := os.Symlink(outsideDir, linkDir); err != nil {
+		t.Fatalf("os.Symlink(%q, %q) err = %v", outsideDir, linkDir, err)
+	}
+	parentLinkSink, err := NewJSONLSink(filepath.Join(linkDir, "canary.jsonl"))
+	if err != nil {
+		t.Fatalf("NewJSONLSink(parent symlink) err = %v", err)
+	}
+	if err := parentLinkSink.Write(t.Context(), sample); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Errorf("parentLinkSink.Write() err = %v, want symlink refusal", err)
+	}
+	if _, err := os.Stat(filepath.Join(outsideDir, "canary.jsonl")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("parent-directory symlink wrote outside file: stat err = %v, want ErrNotExist", err)
+	}
+
+	// Verify concurrent final-component symlink TOCTOU swap never writes to out-of-root canary.
+	raceDir := t.TempDir()
+	raceTarget := filepath.Join(raceDir, "feedback.jsonl")
+	canaryPath := filepath.Join(outsideDir, "toctou-canary.jsonl")
+	if err := os.WriteFile(canaryPath, nil, 0o600); err != nil {
+		t.Fatalf("os.WriteFile(%q) err = %v", canaryPath, err)
+	}
+	raceSink, err := NewJSONLSink(raceTarget)
+	if err != nil {
+		t.Fatalf("NewJSONLSink(%q) err = %v", raceTarget, err)
+	}
+	var stop atomic.Bool
+	var swapWG sync.WaitGroup
+	swapWG.Add(1)
+	go func() {
+		defer swapWG.Done()
+		for !stop.Load() {
+			_ = os.Remove(raceTarget)
+			_ = os.Symlink(canaryPath, raceTarget)
+			_ = os.Remove(raceTarget)
+		}
+	}()
+	for i := range 60 {
+		_ = raceSink.Write(t.Context(), Entry{
+			ID:        fmt.Sprintf("fb_race_%d", i),
+			Timestamp: time.Now().UTC(),
+			Message:   "canary-toctou-race",
+			Category:  "bug",
+		})
+	}
+	stop.Store(true)
+	swapWG.Wait()
+
+	canaryBytes, err := os.ReadFile(canaryPath)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) err = %v", canaryPath, err)
+	}
+	if len(canaryBytes) != 0 {
+		t.Errorf("TOCTOU race wrote %d bytes to out-of-root canary %q: %q", len(canaryBytes), canaryPath, string(canaryBytes))
 	}
 }
 

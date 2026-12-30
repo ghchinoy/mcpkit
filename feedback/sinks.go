@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -119,9 +120,17 @@ func WithMaxLineBytes(limit int) JSONLSinkOption {
 
 // NewJSONLSink validates path and returns a bounded append-only JSONL sink.
 func NewJSONLSink(path string, opts ...JSONLSinkOption) (*JSONLSink, error) {
-	cleaned := strings.TrimSpace(path)
-	if cleaned == "" {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
 		return nil, errors.New("feedback: JSONL file path must not be empty")
+	}
+	if strings.HasSuffix(trimmed, string(os.PathSeparator)) || strings.HasSuffix(trimmed, "/") {
+		return nil, fmt.Errorf("feedback: JSONL file path %q must refer to a file, not a directory", path)
+	}
+	cleaned := filepath.Clean(trimmed)
+	base := filepath.Base(cleaned)
+	if base == "" || base == "." || base == ".." || base == string(os.PathSeparator) {
+		return nil, fmt.Errorf("feedback: invalid JSONL file path %q", path)
 	}
 	sink := &JSONLSink{
 		path:         cleaned,
@@ -137,7 +146,8 @@ func NewJSONLSink(path string, opts ...JSONLSinkOption) (*JSONLSink, error) {
 }
 
 // Write marshals entry as a single JSON line and appends it to the configured
-// file, enforcing line and total file size bounds while refusing symlinks.
+// file, enforcing line and total file size bounds while refusing parent and
+// target symlinks atomically via os.OpenRoot.
 func (s *JSONLSink) Write(ctx context.Context, entry Entry) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -154,7 +164,35 @@ func (s *JSONLSink) Write(ctx context.Context, entry Entry) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if info, err := os.Lstat(s.path); err == nil {
+	dir := filepath.Dir(s.path)
+	base := filepath.Base(s.path)
+
+	dirInfo, err := os.Lstat(dir)
+	if err != nil {
+		return fmt.Errorf("stat feedback directory %q: %w", dir, err)
+	}
+	if dirInfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("feedback: refusing to write through symlinked directory %q", dir)
+	}
+	if !dirInfo.IsDir() {
+		return fmt.Errorf("feedback: parent path %q is not a directory", dir)
+	}
+
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return fmt.Errorf("opening feedback directory %q: %w", dir, err)
+	}
+	defer root.Close()
+
+	rootInfo, err := root.Stat(".")
+	if err != nil {
+		return fmt.Errorf("stat opened feedback directory %q: %w", dir, err)
+	}
+	if !os.SameFile(dirInfo, rootInfo) {
+		return fmt.Errorf("feedback: refusing to write after directory swap on %q", dir)
+	}
+
+	if info, err := root.Lstat(base); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("feedback: refusing to write to symlink %q", s.path)
 		}
@@ -168,7 +206,7 @@ func (s *JSONLSink) Write(ctx context.Context, entry Entry) error {
 		return fmt.Errorf("stat feedback file %q: %w", s.path, err)
 	}
 
-	file, err := os.OpenFile(s.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	file, err := root.OpenFile(base, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return fmt.Errorf("opening feedback file %q: %w", s.path, err)
 	}

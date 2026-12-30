@@ -103,11 +103,12 @@ func WithReplacement(placeholder string) RedactionOption {
 }
 
 type redactingHandler struct {
-	next        slog.Handler
-	replacement string
-	exactKeys   map[string]struct{}
-	suffixes    []string
-	replacer    *strings.Replacer
+	next           slog.Handler
+	replacement    string
+	exactKeys      map[string]struct{}
+	maxExactKeyLen int
+	suffixes       []string
+	replacer       *strings.Replacer
 }
 
 // NewRedactingHandler wraps next so sensitive attribute keys, Authorization
@@ -136,6 +137,13 @@ func NewRedactingHandler(next slog.Handler, opts ...RedactionOption) slog.Handle
 		}
 	}
 
+	maxExact := 0
+	for k := range cfg.exactKeys {
+		if len(k) > maxExact {
+			maxExact = len(k)
+		}
+	}
+
 	var replacer *strings.Replacer
 	if len(cfg.literals) > 0 {
 		pairs := make([]string, 0, len(cfg.literals)*2)
@@ -146,11 +154,12 @@ func NewRedactingHandler(next slog.Handler, opts ...RedactionOption) slog.Handle
 	}
 
 	return &redactingHandler{
-		next:        next,
-		replacement: cfg.replacement,
-		exactKeys:   cfg.exactKeys,
-		suffixes:    cfg.suffixes,
-		replacer:    replacer,
+		next:           next,
+		replacement:    cfg.replacement,
+		exactKeys:      cfg.exactKeys,
+		maxExactKeyLen: maxExact,
+		suffixes:       cfg.suffixes,
+		replacer:       replacer,
 	}
 }
 
@@ -159,11 +168,37 @@ func (h *redactingHandler) Enabled(ctx context.Context, level slog.Level) bool {
 }
 
 func (h *redactingHandler) Handle(ctx context.Context, r slog.Record) error {
-	cloned := slog.NewRecord(r.Time, r.Level, h.scrubString(r.Message), r.PC)
+	scrubbedMsg := h.scrubString(r.Message)
+	changed := scrubbedMsg != r.Message
+
+	numAttrs := r.NumAttrs()
+	if numAttrs == 0 {
+		if !changed {
+			return h.next.Handle(ctx, r)
+		}
+		cloned := slog.NewRecord(r.Time, r.Level, scrubbedMsg, r.PC)
+		return h.next.Handle(ctx, cloned)
+	}
+
+	var stackAttrs [16]slog.Attr
+	attrs := stackAttrs[:0]
+	if numAttrs > len(stackAttrs) {
+		attrs = make([]slog.Attr, 0, numAttrs)
+	}
 	r.Attrs(func(a slog.Attr) bool {
-		cloned.AddAttrs(h.scrubAttr(a))
+		clean, attrChanged := h.scrubAttr(a)
+		if attrChanged {
+			changed = true
+		}
+		attrs = append(attrs, clean)
 		return true
 	})
+	if !changed {
+		return h.next.Handle(ctx, r)
+	}
+
+	cloned := slog.NewRecord(r.Time, r.Level, scrubbedMsg, r.PC)
+	cloned.AddAttrs(attrs...)
 	return h.next.Handle(ctx, cloned)
 }
 
@@ -173,14 +208,15 @@ func (h *redactingHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	}
 	scrubbed := make([]slog.Attr, len(attrs))
 	for i, a := range attrs {
-		scrubbed[i] = h.scrubAttr(a)
+		scrubbed[i], _ = h.scrubAttr(a)
 	}
 	return &redactingHandler{
-		next:        h.next.WithAttrs(scrubbed),
-		replacement: h.replacement,
-		exactKeys:   h.exactKeys,
-		suffixes:    h.suffixes,
-		replacer:    h.replacer,
+		next:           h.next.WithAttrs(scrubbed),
+		replacement:    h.replacement,
+		exactKeys:      h.exactKeys,
+		maxExactKeyLen: h.maxExactKeyLen,
+		suffixes:       h.suffixes,
+		replacer:       h.replacer,
 	}
 }
 
@@ -189,51 +225,142 @@ func (h *redactingHandler) WithGroup(name string) slog.Handler {
 		return h
 	}
 	return &redactingHandler{
-		next:        h.next.WithGroup(name),
-		replacement: h.replacement,
-		exactKeys:   h.exactKeys,
-		suffixes:    h.suffixes,
-		replacer:    h.replacer,
+		next:           h.next.WithGroup(name),
+		replacement:    h.replacement,
+		exactKeys:      h.exactKeys,
+		maxExactKeyLen: h.maxExactKeyLen,
+		suffixes:       h.suffixes,
+		replacer:       h.replacer,
 	}
 }
 
-func (h *redactingHandler) scrubAttr(a slog.Attr) slog.Attr {
+func (h *redactingHandler) scrubAttr(a slog.Attr) (slog.Attr, bool) {
+	wasLogValuer := a.Value.Kind() == slog.KindLogValuer
 	v := a.Value.Resolve()
 	if h.isSensitiveKey(a.Key) {
-		return slog.String(a.Key, h.replacement)
+		return slog.String(a.Key, h.replacement), true
 	}
 	switch v.Kind() {
 	case slog.KindString:
-		return slog.String(a.Key, h.scrubString(v.String()))
+		orig := v.String()
+		cleaned := h.scrubString(orig)
+		if cleaned != orig {
+			return slog.String(a.Key, cleaned), true
+		}
+		return slog.Attr{Key: a.Key, Value: v}, wasLogValuer
 	case slog.KindGroup:
 		groupAttrs := v.Group()
-		scrubbed := make([]any, len(groupAttrs))
+		var scrubbed []slog.Attr
 		for i, child := range groupAttrs {
-			scrubbed[i] = h.scrubAttr(child)
+			cleanChild, childChanged := h.scrubAttr(child)
+			if childChanged {
+				if scrubbed == nil {
+					scrubbed = make([]slog.Attr, len(groupAttrs))
+					copy(scrubbed[:i], groupAttrs[:i])
+				}
+				scrubbed[i] = cleanChild
+				continue
+			}
+			if scrubbed != nil {
+				scrubbed[i] = cleanChild
+			}
 		}
-		return slog.Group(a.Key, scrubbed...)
+		if scrubbed != nil {
+			return slog.GroupAttrs(a.Key, scrubbed...), true
+		}
+		return slog.Attr{Key: a.Key, Value: v}, wasLogValuer
 	case slog.KindAny:
 		if err, ok := v.Any().(error); ok && err != nil {
-			return slog.String(a.Key, h.scrubString(err.Error()))
+			orig := err.Error()
+			cleaned := h.scrubString(orig)
+			if cleaned != orig {
+				return slog.String(a.Key, cleaned), true
+			}
 		}
 	}
-	return slog.Attr{Key: a.Key, Value: v}
+	return slog.Attr{Key: a.Key, Value: v}, wasLogValuer
 }
 
 func (h *redactingHandler) isSensitiveKey(key string) bool {
 	if key == "" {
 		return false
 	}
-	lower := strings.ToLower(key)
-	if _, ok := h.exactKeys[lower]; ok {
+
+	isASCII := true
+	hasUpper := false
+	for i := range len(key) {
+		c := key[i]
+		if c >= 0x80 {
+			isASCII = false
+			break
+		}
+		if c >= 'A' && c <= 'Z' {
+			hasUpper = true
+		}
+	}
+
+	if !isASCII {
+		lower := strings.ToLower(key)
+		if _, ok := h.exactKeys[lower]; ok {
+			return true
+		}
+		for _, suffix := range h.suffixes {
+			if strings.HasSuffix(lower, suffix) {
+				return true
+			}
+		}
+		return false
+	}
+
+	if len(key) <= h.maxExactKeyLen && h.matchesExactKeyASCII(key, hasUpper) {
 		return true
 	}
+
 	for _, suffix := range h.suffixes {
-		if strings.HasSuffix(lower, suffix) {
+		if hasSuffixFoldASCII(key, suffix) {
 			return true
 		}
 	}
 	return false
+}
+
+func (h *redactingHandler) matchesExactKeyASCII(key string, hasUpper bool) bool {
+	if !hasUpper {
+		_, ok := h.exactKeys[key]
+		return ok
+	}
+	if len(key) <= 64 {
+		var buf [64]byte
+		for i := range len(key) {
+			c := key[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			buf[i] = c
+		}
+		_, ok := h.exactKeys[string(buf[:len(key)])]
+		return ok
+	}
+	_, ok := h.exactKeys[strings.ToLower(key)]
+	return ok
+}
+
+func hasSuffixFoldASCII(s, lowerSuffix string) bool {
+	n := len(lowerSuffix)
+	if len(s) < n {
+		return false
+	}
+	start := len(s) - n
+	for i := range n {
+		c := s[start+i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lowerSuffix[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func (h *redactingHandler) scrubString(s string) string {
@@ -243,11 +370,43 @@ func (h *redactingHandler) scrubString(s string) string {
 	if h.replacer != nil {
 		s = h.replacer.Replace(s)
 	}
-	if strings.Contains(strings.ToLower(s), "bearer") {
+	if containsBearerFold(s) {
 		s = bearerPattern.ReplaceAllString(s, "Bearer "+h.replacement)
 	}
-	if strings.Contains(s, "AIza") || strings.Contains(s, "sk-") || strings.Contains(s, "gh") {
+	if strings.Contains(s, "AIza") || strings.Contains(s, "sk-") || containsGitHubTokenPrefix(s) {
 		s = apiKeyPattern.ReplaceAllString(s, h.replacement)
 	}
 	return s
+}
+
+func containsBearerFold(s string) bool {
+	for i := 0; i <= len(s)-6; i++ {
+		if (s[i]|0x20) == 'b' &&
+			(s[i+1]|0x20) == 'e' &&
+			(s[i+2]|0x20) == 'a' &&
+			(s[i+3]|0x20) == 'r' &&
+			(s[i+4]|0x20) == 'e' &&
+			(s[i+5]|0x20) == 'r' {
+			return true
+		}
+	}
+	return false
+}
+
+func containsGitHubTokenPrefix(s string) bool {
+	for offset := 0; offset < len(s); {
+		idx := strings.Index(s[offset:], "gh")
+		if idx < 0 {
+			return false
+		}
+		pos := offset + idx
+		if pos+4 <= len(s) && s[pos+3] == '_' {
+			switch s[pos+2] {
+			case 'p', 'o', 'u', 's', 'r':
+				return true
+			}
+		}
+		offset = pos + 2
+	}
+	return false
 }
