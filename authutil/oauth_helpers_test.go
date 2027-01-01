@@ -312,6 +312,66 @@ func TestCIMDCache_CachingETagSingleflightAndLRU(t *testing.T) {
 	}
 }
 
+func TestCIMDCache_BoundsConcurrentOutboundFetches(t *testing.T) {
+	var inFlight atomic.Int32
+	var peak atomic.Int32
+	gate := make(chan struct{})
+
+	var srvURL string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cur := inFlight.Add(1)
+		for {
+			prev := peak.Load()
+			if cur <= prev || peak.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		<-gate
+		inFlight.Add(-1)
+		_ = json.NewEncoder(w).Encode(ClientMetadata{
+			ClientID:     srvURL + r.URL.Path,
+			ClientName:   r.URL.Path,
+			RedirectURIs: []string{"http://127.0.0.1:8080/cb"},
+		})
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	cache := NewCIMDCache(&CIMDCacheOptions{
+		Client:               srv.Client(),
+		MaxConcurrentFetches: 2,
+	})
+
+	// Launch 2 fetches that occupy both semaphore slots.
+	var wg sync.WaitGroup
+	for i := range 2 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, _ = cache.Resolve(t.Context(), fmt.Sprintf("%s/slot-%d.json", srvURL, idx))
+		}(i)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for inFlight.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// A third unique URL with a short timeout must fail fast on ctx cancellation
+	// while waiting for a semaphore slot rather than spawning a 3rd outbound fetch.
+	shortCtx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancel()
+	if _, err := cache.Resolve(shortCtx, srvURL+"/blocked.json"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Resolve(semaphore full, short timeout) err = %v, want context.DeadlineExceeded", err)
+	}
+
+	close(gate)
+	wg.Wait()
+
+	if got := peak.Load(); got > 2 {
+		t.Errorf("CIMDCache peak concurrent outbound fetches = %d, want <= 2", got)
+	}
+}
+
 func TestValidatePublicClientRegistration(t *testing.T) {
 	valid := &oauthex.ClientRegistrationMetadata{
 		ClientName:              "MCP Inspector",

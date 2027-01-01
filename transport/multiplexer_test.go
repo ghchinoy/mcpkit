@@ -129,3 +129,52 @@ func TestMultiplexer_ForceSSEOnlyOnGET(t *testing.T) {
 		t.Errorf("Multiplexer POST with X-Mcp-Force-Sse status = %d, want 200 (body: %s)", rr.Code, rr.Body.String())
 	}
 }
+
+func TestMultiplexer_XAccelBufferingAndJSONResponse(t *testing.T) {
+	srv := mcp.NewServer(&mcp.Implementation{Name: "test-mcp", Version: "1.0.0"}, nil)
+	initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28","capabilities":{},"clientInfo":{"name":"probe","version":"1.0"}}}`
+
+	// Default SSE-framed POST /mcp sets X-Accel-Buffering: no.
+	defaultMux := NewMultiplexer(func(*http.Request) *mcp.Server { return srv }, nil)
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(initBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	rr := httptest.NewRecorder()
+	defaultMux.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("NewMultiplexer(default) POST status = %d, want 200", rr.Code)
+	}
+	if got := rr.Header().Get("X-Accel-Buffering"); got != "no" {
+		t.Errorf("NewMultiplexer(default) POST X-Accel-Buffering = %q, want %q", got, "no")
+	}
+
+	// DisableXAccelBuffering suppresses Multiplexer's own X-Accel-Buffering injection on GET.
+	disabledMux := NewMultiplexer(func(*http.Request) *mcp.Server { return srv }, &MultiplexerOptions{
+		DisableXAccelBuffering: true,
+	})
+	reqDis := httptest.NewRequest(http.MethodDelete, "/mcp", nil)
+	rrDis := httptest.NewRecorder()
+	disabledMux.ServeHTTP(rrDis, reqDis)
+	if got := rrDis.Header().Get("X-Accel-Buffering"); got != "" {
+		t.Errorf("NewMultiplexer(DisableXAccelBuffering=true) DELETE X-Accel-Buffering = %q, want empty", got)
+	}
+
+	// JSONResponse: true returns plain application/json and omits X-Accel-Buffering on POST.
+	jsonMux := NewMultiplexer(func(*http.Request) *mcp.Server { return srv }, &MultiplexerOptions{
+		JSONResponse: true,
+	})
+	reqJSON := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(initBody))
+	reqJSON.Header.Set("Content-Type", "application/json")
+	reqJSON.Header.Set("Accept", "application/json, text/event-stream")
+	rrJSON := httptest.NewRecorder()
+	jsonMux.ServeHTTP(rrJSON, reqJSON)
+	if rrJSON.Code != http.StatusOK {
+		t.Fatalf("NewMultiplexer(JSONResponse=true) POST status = %d, want 200 (body: %s)", rrJSON.Code, rrJSON.Body.String())
+	}
+	if ct := rrJSON.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Errorf("NewMultiplexer(JSONResponse=true) POST Content-Type = %q, want application/json", ct)
+	}
+	if got := rrJSON.Header().Get("X-Accel-Buffering"); got != "" {
+		t.Errorf("NewMultiplexer(JSONResponse=true) POST X-Accel-Buffering = %q, want empty", got)
+	}
+}

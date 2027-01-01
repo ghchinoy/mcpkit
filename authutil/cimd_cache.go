@@ -12,11 +12,12 @@ import (
 )
 
 const (
-	defaultCIMDCacheMaxEntries   = 512
-	defaultCIMDCacheTTL          = 5 * time.Minute
-	defaultCIMDCacheMinTTL       = 30 * time.Second
-	defaultCIMDCacheMaxTTL       = 1 * time.Hour
-	defaultCIMDCacheFetchTimeout = 10 * time.Second
+	defaultCIMDCacheMaxEntries    = 512
+	defaultCIMDCacheMaxConcurrent = 16
+	defaultCIMDCacheTTL           = 5 * time.Minute
+	defaultCIMDCacheMinTTL        = 30 * time.Second
+	defaultCIMDCacheMaxTTL        = 1 * time.Hour
+	defaultCIMDCacheFetchTimeout  = 10 * time.Second
 )
 
 // CIMDCacheOptions configures NewCIMDCache.
@@ -28,6 +29,11 @@ type CIMDCacheOptions struct {
 
 	// MaxEntries bounds the O(1) LRU cache capacity (defaults to 512).
 	MaxEntries int
+
+	// MaxConcurrentFetches bounds simultaneous outbound CIMD HTTP fetches
+	// across distinct URLs (defaults to 16). Callers waiting for a slot honor
+	// their own ctx cancellation.
+	MaxConcurrentFetches int
 
 	// DefaultTTL is used when a CIMD response omits Cache-Control max-age
 	// (defaults to 5m).
@@ -73,6 +79,7 @@ type CIMDCache struct {
 	maxTTL       time.Duration
 	fetchTimeout time.Duration
 	now          func() time.Time
+	sem          chan struct{}
 
 	mu       sync.Mutex
 	entries  map[string]*list.Element
@@ -82,6 +89,7 @@ type CIMDCache struct {
 
 // NewCIMDCache constructs a bounded, concurrency-safe CIMD cache.
 func NewCIMDCache(opts *CIMDCacheOptions) *CIMDCache {
+	maxConcurrent := defaultCIMDCacheMaxConcurrent
 	c := &CIMDCache{
 		maxEntries:   defaultCIMDCacheMaxEntries,
 		defaultTTL:   defaultCIMDCacheTTL,
@@ -97,6 +105,9 @@ func NewCIMDCache(opts *CIMDCacheOptions) *CIMDCache {
 		c.client = opts.Client
 		if opts.MaxEntries > 0 {
 			c.maxEntries = opts.MaxEntries
+		}
+		if opts.MaxConcurrentFetches > 0 {
+			maxConcurrent = opts.MaxConcurrentFetches
 		}
 		if opts.DefaultTTL > 0 {
 			c.defaultTTL = opts.DefaultTTL
@@ -123,6 +134,7 @@ func NewCIMDCache(opts *CIMDCacheOptions) *CIMDCache {
 	if c.defaultTTL > c.maxTTL {
 		c.defaultTTL = c.maxTTL
 	}
+	c.sem = make(chan struct{}, maxConcurrent)
 	return c
 }
 
@@ -175,9 +187,17 @@ func (c *CIMDCache) Resolve(ctx context.Context, metadataURL string) (ClientMeta
 		ifNoneMatch = staleEntry.etag
 	}
 
+	select {
+	case c.sem <- struct{}{}:
+		defer func() { <-c.sem }()
+	case <-ctx.Done():
+		c.finishInflight(metadataURL, call, ClientMetadata{}, ctx.Err())
+		return ClientMetadata{}, ctx.Err()
+	}
+
 	// Detach caller cancellation during the coalesced fetch so one cancelled
 	// caller cannot abort sibling waiters, while bounding execution with a
-	// finite timeout.
+	// finite timeout and the concurrency semaphore above.
 	fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.fetchTimeout)
 	res, err := fetchCIMDWithHeaders(fetchCtx, c.client, metadataURL, ifNoneMatch)
 	cancel()
@@ -194,17 +214,21 @@ func (c *CIMDCache) Resolve(ctx context.Context, metadataURL string) (ClientMeta
 		c.storeResult(metadataURL, resolvedDoc, res)
 	}
 
-	c.mu.Lock()
-	call.doc = resolvedDoc
-	call.err = err
-	delete(c.inflight, metadataURL)
-	close(call.done)
-	c.mu.Unlock()
+	c.finishInflight(metadataURL, call, resolvedDoc, err)
 
 	if ctx.Err() != nil {
 		return ClientMetadata{}, ctx.Err()
 	}
 	return resolvedDoc, err
+}
+
+func (c *CIMDCache) finishInflight(metadataURL string, call *cimdInflight, doc ClientMetadata, err error) {
+	c.mu.Lock()
+	call.doc = doc
+	call.err = err
+	delete(c.inflight, metadataURL)
+	close(call.done)
+	c.mu.Unlock()
 }
 
 func (c *CIMDCache) storeResult(metadataURL string, doc ClientMetadata, res cimdFetchResult) {

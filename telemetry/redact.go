@@ -2,13 +2,17 @@ package telemetry
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
+	"net/http"
 	"regexp"
 	"strings"
 )
 
 // RedactedValue is the default placeholder written in place of scrubbed secrets.
 const RedactedValue = "[REDACTED]"
+
+const maxAnyRedactionDepth = 8
 
 var (
 	bearerPattern = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{4,}`)
@@ -109,6 +113,7 @@ type redactingHandler struct {
 	maxExactKeyLen int
 	suffixes       []string
 	replacer       *strings.Replacer
+	redactAll      bool
 }
 
 // NewRedactingHandler wraps next so sensitive attribute keys, Authorization
@@ -217,6 +222,7 @@ func (h *redactingHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 		maxExactKeyLen: h.maxExactKeyLen,
 		suffixes:       h.suffixes,
 		replacer:       h.replacer,
+		redactAll:      h.redactAll,
 	}
 }
 
@@ -231,13 +237,14 @@ func (h *redactingHandler) WithGroup(name string) slog.Handler {
 		maxExactKeyLen: h.maxExactKeyLen,
 		suffixes:       h.suffixes,
 		replacer:       h.replacer,
+		redactAll:      h.redactAll || h.isSensitiveKey(name),
 	}
 }
 
 func (h *redactingHandler) scrubAttr(a slog.Attr) (slog.Attr, bool) {
 	wasLogValuer := a.Value.Kind() == slog.KindLogValuer
 	v := a.Value.Resolve()
-	if h.isSensitiveKey(a.Key) {
+	if h.redactAll || h.isSensitiveKey(a.Key) {
 		return slog.String(a.Key, h.replacement), true
 	}
 	switch v.Kind() {
@@ -270,15 +277,149 @@ func (h *redactingHandler) scrubAttr(a slog.Attr) (slog.Attr, bool) {
 		}
 		return slog.Attr{Key: a.Key, Value: v}, wasLogValuer
 	case slog.KindAny:
-		if err, ok := v.Any().(error); ok && err != nil {
-			orig := err.Error()
-			cleaned := h.scrubString(orig)
-			if cleaned != orig {
-				return slog.String(a.Key, cleaned), true
-			}
+		if clean, changed := h.scrubAny(v.Any(), 0); changed {
+			return slog.Any(a.Key, clean), true
 		}
 	}
 	return slog.Attr{Key: a.Key, Value: v}, wasLogValuer
+}
+
+func (h *redactingHandler) scrubAny(val any, depth int) (any, bool) {
+	if val == nil || depth >= maxAnyRedactionDepth {
+		return val, false
+	}
+	switch x := val.(type) {
+	case string:
+		cleaned := h.scrubString(x)
+		return cleaned, cleaned != x
+	case error:
+		orig := x.Error()
+		cleaned := h.scrubString(orig)
+		return cleaned, cleaned != orig
+	case http.Header:
+		return h.scrubHTTPHeader(x)
+	case map[string]string:
+		return h.scrubStringMap(x)
+	case map[string]any:
+		return h.scrubAnyMap(x, depth+1)
+	case []string:
+		return h.scrubStringSlice(x)
+	case fmt.Stringer:
+		orig := x.String()
+		cleaned := h.scrubString(orig)
+		return cleaned, cleaned != orig
+	}
+	return val, false
+}
+
+func (h *redactingHandler) scrubHTTPHeader(hdr http.Header) (http.Header, bool) {
+	var out http.Header
+	for k, vals := range hdr {
+		if h.isSensitiveKey(k) {
+			if out == nil {
+				out = cloneHTTPHeader(hdr)
+			}
+			out[k] = []string{h.replacement}
+			continue
+		}
+		if cleaned, changed := h.scrubStringSlice(vals); changed {
+			if out == nil {
+				out = cloneHTTPHeader(hdr)
+			}
+			out[k] = cleaned
+		}
+	}
+	if out == nil {
+		return hdr, false
+	}
+	return out, true
+}
+
+func cloneHTTPHeader(hdr http.Header) http.Header {
+	cloned := make(http.Header, len(hdr))
+	for k, v := range hdr {
+		cloned[k] = append([]string(nil), v...)
+	}
+	return cloned
+}
+
+func (h *redactingHandler) scrubStringMap(m map[string]string) (map[string]string, bool) {
+	var out map[string]string
+	for k, v := range m {
+		if h.isSensitiveKey(k) {
+			if out == nil {
+				out = cloneStringMap(m)
+			}
+			out[k] = h.replacement
+			continue
+		}
+		if cleaned := h.scrubString(v); cleaned != v {
+			if out == nil {
+				out = cloneStringMap(m)
+			}
+			out[k] = cleaned
+		}
+	}
+	if out == nil {
+		return m, false
+	}
+	return out, true
+}
+
+func cloneStringMap(m map[string]string) map[string]string {
+	cloned := make(map[string]string, len(m))
+	for k, v := range m {
+		cloned[k] = v
+	}
+	return cloned
+}
+
+func (h *redactingHandler) scrubAnyMap(m map[string]any, depth int) (map[string]any, bool) {
+	var out map[string]any
+	for k, v := range m {
+		if h.isSensitiveKey(k) {
+			if out == nil {
+				out = cloneAnyMap(m)
+			}
+			out[k] = h.replacement
+			continue
+		}
+		if cleaned, changed := h.scrubAny(v, depth); changed {
+			if out == nil {
+				out = cloneAnyMap(m)
+			}
+			out[k] = cleaned
+		}
+	}
+	if out == nil {
+		return m, false
+	}
+	return out, true
+}
+
+func cloneAnyMap(m map[string]any) map[string]any {
+	cloned := make(map[string]any, len(m))
+	for k, v := range m {
+		cloned[k] = v
+	}
+	return cloned
+}
+
+func (h *redactingHandler) scrubStringSlice(ss []string) ([]string, bool) {
+	var out []string
+	for i, s := range ss {
+		if cleaned := h.scrubString(s); cleaned != s {
+			if out == nil {
+				out = make([]string, len(ss))
+				copy(out, ss)
+			}
+			out[i] = cleaned
+		}
+	}
+	if out == nil {
+		return ss, false
+	}
+	return out, true
 }
 
 func (h *redactingHandler) isSensitiveKey(key string) bool {

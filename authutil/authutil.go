@@ -455,20 +455,16 @@ func RequestBaseURLWithProxyHops(r *http.Request, publicBaseURL string, trustedP
 	}
 	var host string
 	if trustedProxyHops > 0 {
-		if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
-			scheme = "https"
-		}
-		var parts []string
-		for _, hdr := range r.Header.Values("X-Forwarded-Host") {
-			for part := range strings.SplitSeq(hdr, ",") {
-				parts = append(parts, strings.TrimSpace(part))
+		if proto := rightmostProxyHeader(r.Header.Values("X-Forwarded-Proto"), trustedProxyHops); proto != "" {
+			if strings.EqualFold(proto, "https") {
+				scheme = "https"
+			}
+			if strings.EqualFold(proto, "http") {
+				scheme = "http"
 			}
 		}
-		if len(parts) >= trustedProxyHops {
-			candidate := parts[len(parts)-trustedProxyHops]
-			if isValidHostHeader(candidate) {
-				host = candidate
-			}
+		if candidate := rightmostProxyHeader(r.Header.Values("X-Forwarded-Host"), trustedProxyHops); isValidHostHeader(candidate) {
+			host = candidate
 		}
 	}
 	if host == "" {
@@ -480,6 +476,21 @@ func RequestBaseURLWithProxyHops(r *http.Request, publicBaseURL string, trustedP
 		return ""
 	}
 	return scheme + "://" + host
+}
+
+func rightmostProxyHeader(values []string, trustedProxyHops int) string {
+	var parts []string
+	for _, hdr := range values {
+		for part := range strings.SplitSeq(hdr, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				parts = append(parts, trimmed)
+			}
+		}
+	}
+	if len(parts) < trustedProxyHops {
+		return ""
+	}
+	return parts[len(parts)-trustedProxyHops]
 }
 
 // isValidHostHeader verifies that raw is a valid HTTP host[:port] without

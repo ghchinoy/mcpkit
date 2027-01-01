@@ -5,9 +5,16 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net/http"
 	"strings"
 	"testing"
 )
+
+type bearerStringer struct {
+	text string
+}
+
+func (s bearerStringer) String() string { return s.text }
 
 type secretLogValuer struct {
 	calls int
@@ -95,6 +102,56 @@ func TestRedactingHandler_FastPathsAndEdgeCases(t *testing.T) {
 	meta, _ := grpRec["meta"].(map[string]any)
 	if meta == nil || meta["repo"] != "github.com/ghchinoy/mcpkit" || meta["count"] != float64(42) {
 		t.Errorf("benign group meta = %+v, want unchanged repo and count", meta)
+	}
+}
+
+func TestRedactingHandler_SensitiveWithGroupAndKindAny(t *testing.T) {
+	var buf bytes.Buffer
+	base := NewCloudLoggingLogger(&buf, slog.LevelInfo).Handler()
+	redacted := NewRedactingHandler(base, WithRedactedLiterals("top-secret-literal-99"))
+	logger := slog.New(redacted)
+
+	// 1. Sensitive WithGroup name redacts all child attrs (including nested WithGroup/WithAttrs).
+	credLogger := logger.WithGroup("user_credentials").With("raw", "never-leak").WithGroup("nested")
+	credLogger.Info("group check", "value", "also-secret")
+
+	// 2. Non-error KindAny values: http.Header, map[string]string, map[string]any, []string, fmt.Stringer.
+	hdr := http.Header{
+		"Authorization": []string{"Bearer eyJhbGciOiJIUzI1NiJ9.secret"},
+		"X-Trace":       []string{"ok", "token=ghp_123456789012345678901234567890"},
+	}
+	logger.Info("any check",
+		"headers", hdr,
+		"str_map", map[string]string{"password": "pw", "note": "Bearer secret12345"},
+		"any_map", map[string]any{
+			"api_key": "raw-key",
+			"nested":  map[string]any{"msg": "contains top-secret-literal-99"},
+		},
+		"tags", []string{"benign", "sk-abcdefghijklmnopqrstuvwxyz012345"},
+		"stringer", bearerStringer{text: "auth Bearer mytoken12345"},
+	)
+
+	out := buf.String()
+	leaks := []string{
+		"never-leak",
+		"also-secret",
+		"eyJhbGciOiJIUzI1NiJ9.secret",
+		"ghp_123456789012345678901234567890",
+		`"pw"`,
+		"secret12345",
+		"raw-key",
+		"top-secret-literal-99",
+		"sk-abcdefghijklmnopqrstuvwxyz012345",
+		"mytoken12345",
+	}
+	for _, leak := range leaks {
+		if strings.Contains(out, leak) {
+			t.Errorf("NewRedactingHandler leaked %q in output:\n%s", leak, out)
+		}
+	}
+	// Original http.Header must not be mutated in place.
+	if hdr.Get("Authorization") != "Bearer eyJhbGciOiJIUzI1NiJ9.secret" {
+		t.Errorf("NewRedactingHandler mutated caller http.Header in place: %v", hdr)
 	}
 }
 

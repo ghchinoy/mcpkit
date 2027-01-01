@@ -29,6 +29,11 @@ type MultiplexerOptions struct {
 	TraceProjectID         string
 	StreamKeepAlive        time.Duration
 	DisableXAccelBuffering bool
+	// JSONResponse opts into plain application/json responses for stateless
+	// Streamable HTTP POST requests instead of text/event-stream SSE framing.
+	// Defaults to false to preserve SSE framing and server-initiated progress
+	// notifications.
+	JSONResponse bool
 }
 
 // Multiplexer routes incoming HTTP requests to either the stateless Streamable
@@ -37,6 +42,7 @@ type MultiplexerOptions struct {
 type Multiplexer struct {
 	requestLogger          func(*http.Request) *slog.Logger
 	disableXAccelBuffering bool
+	jsonResponse           bool
 	sseHandler             http.Handler
 	streamableHandler      http.Handler
 }
@@ -71,9 +77,11 @@ func NewMultiplexer(getServer func(*http.Request) *mcp.Server, opts *Multiplexer
 	return &Multiplexer{
 		requestLogger:          telemetry.NewRequestLoggerFunc(reqOpts...),
 		disableXAccelBuffering: cfg.DisableXAccelBuffering,
+		jsonResponse:           cfg.JSONResponse,
 		sseHandler:             mcp.NewSSEHandler(getServer, nil),
 		streamableHandler: mcp.NewStreamableHTTPHandler(getServer, &mcp.StreamableHTTPOptions{
 			Stateless:                    true,
+			JSONResponse:                 cfg.JSONResponse,
 			Logger:                       telemetry.StatelessServerLogger(logger),
 			PropagateRequestCancellation: true,
 			StreamKeepAlive:              cfg.StreamKeepAlive,
@@ -115,7 +123,7 @@ func (m *Multiplexer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r.Header.Get("Mcp-Session-Id") != "" ||
 		r.Method == http.MethodDelete ||
 		(r.Method == http.MethodPost && r.URL.RawQuery == "") {
-		m.streamableHandler.ServeHTTP(w, r.WithContext(telemetry.ContextWithTransport(ctx, telemetry.TransportStreamableHTTP)))
+		m.serveStreamable(w, r, ctx)
 		return
 	}
 
@@ -130,13 +138,20 @@ func (m *Multiplexer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if !hasSessionID {
-			m.streamableHandler.ServeHTTP(w, r.WithContext(telemetry.ContextWithTransport(ctx, telemetry.TransportStreamableHTTP)))
+			m.serveStreamable(w, r, ctx)
 			return
 		}
 	}
 
 	// 4. Default fallback: Legacy Server-Sent Events (GET stream or POST with sessionId).
 	m.sseHandler.ServeHTTP(w, r.WithContext(telemetry.ContextWithTransport(ctx, telemetry.TransportLegacySSE)))
+}
+
+func (m *Multiplexer) serveStreamable(w http.ResponseWriter, r *http.Request, ctx context.Context) {
+	if !m.disableXAccelBuffering && !m.jsonResponse && r.Method == http.MethodPost {
+		w.Header().Set("X-Accel-Buffering", "no")
+	}
+	m.streamableHandler.ServeHTTP(w, r.WithContext(telemetry.ContextWithTransport(ctx, telemetry.TransportStreamableHTTP)))
 }
 
 // NewHTTPServer returns an *http.Server tuned for MCP Streamable HTTP and

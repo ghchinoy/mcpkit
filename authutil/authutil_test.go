@@ -266,6 +266,26 @@ func TestRequestBaseURL_AndMatchesAnyResource(t *testing.T) {
 		t.Errorf("RequestBaseURL(override) = %q, want %q", got, "https://override.example.com")
 	}
 
+	// Multi-value X-Forwarded-Proto selects the N-th rightmost hop.
+	multiProto := httptest.NewRequest(http.MethodGet, "/", nil)
+	multiProto.Host = "internal.run.app"
+	multiProto.Header.Add("X-Forwarded-Proto", "http, https")
+	multiProto.Header.Add("X-Forwarded-Host", "spoof.example, edge.example.com")
+	if got := RequestBaseURLWithProxyHops(multiProto, "", 1); got != "https://edge.example.com" {
+		t.Errorf("RequestBaseURLWithProxyHops(proto=http,https hops=1) = %q, want %q", got, "https://edge.example.com")
+	}
+	multiProto2 := httptest.NewRequest(http.MethodGet, "/", nil)
+	multiProto2.Host = "internal.run.app"
+	multiProto2.Header.Add("X-Forwarded-Proto", "https")
+	multiProto2.Header.Add("X-Forwarded-Proto", "http")
+	multiProto2.Header.Add("X-Forwarded-Host", "edge.example.com, mesh.internal")
+	if got := RequestBaseURLWithProxyHops(multiProto2, "", 2); got != "https://edge.example.com" {
+		t.Errorf("RequestBaseURLWithProxyHops(proto=[https,http] hops=2) = %q, want %q", got, "https://edge.example.com")
+	}
+	if got := RequestBaseURLWithProxyHops(multiProto2, "", 1); got != "http://mesh.internal" {
+		t.Errorf("RequestBaseURLWithProxyHops(proto=[https,http] hops=1) = %q, want %q", got, "http://mesh.internal")
+	}
+
 	if !MatchesAnyResource([]string{"https://mcp.example.com/mcp"}, "https://mcp.example.com/mcp", "https://mcp.example.com/sse") {
 		t.Error("MatchesAnyResource(matching) = false, want true")
 	}
